@@ -8,6 +8,10 @@
 export const STORAGE_KEYS = {
   workEntries: '@labourhisaab/v1/work_entries',
   labourers: '@labourhisaab/v1/labourers',
+  dayStatus: '@labourhisaab/v1/day_status',
+  payments: '@labourhisaab/v1/payments',
+  serviceExpenses: '@labourhisaab/v1/service_expenses',
+  settlements: '@labourhisaab/v1/settlements',
 };
 
 const FORMAT_VERSION = 1;
@@ -28,9 +32,10 @@ export function makeLabourerId(now = Date.now(), random = Math.random) {
 
 /** Replaces the item with the same id (edit / retry) or prepends it (new). Never duplicates. */
 export function upsertById(list, item) {
-  const existing = list.findIndex(x => x.id === item.id);
-  if (existing === -1) return [item, ...list];
-  const next = [...list];
+  const arr = list || [];
+  const existing = arr.findIndex(x => x.id === item.id);
+  if (existing === -1) return [item, ...arr];
+  const next = [...arr];
   next[existing] = item;
   return next;
 }

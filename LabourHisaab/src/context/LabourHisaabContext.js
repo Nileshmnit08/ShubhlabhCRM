@@ -5,7 +5,7 @@
 import React, { createContext, useContext, useState, useMemo, useEffect, useRef } from 'react';
 import { AppState } from 'react-native';
 import { deviceStore } from '../services/deviceStorage';
-import { STORAGE_KEYS, makeEntryId, makeLabourerId } from '../services/LocalPersistence';
+import { STORAGE_KEYS, makeEntryId, makeLabourerId, upsertById } from '../services/LocalPersistence';
 import { createWorkEntryRepository, LOAD_FAILED_MESSAGE } from '../services/WorkEntryRepository';
 import { supabase, isCloudConfigured } from '../services/supabase';
 import { syncAll, queueServerDelete, pendingCount, createSyncStore, contentHash, cloudSaveStatus, contractorErrorKind, readSelection, writeSelection, SELECTION_GONE_MESSAGE, DELETE_ROLES, OPERATOR_DELETE_MESSAGE } from '../services/CloudSync';
@@ -13,6 +13,9 @@ import { createSupabaseSyncAdapter } from '../services/supabaseSyncAdapter';
 import {
   DEFAULT_WORK_RATES,
   INITIAL_LABOURERS,
+  INITIAL_WORK_ENTRIES,
+  INITIAL_PAYMENTS,
+  INITIAL_EXPENSES,
 } from '../constants/initialData';
 import { todayYmd } from '../utils/dates';
 import {
@@ -20,6 +23,9 @@ import {
   calculateLabourerStatement,
   calculatePeriodReport,
   calculateWorkEntry,
+  makeDayStatusKey,
+  isLabourerActiveOnDay,
+  distributeDayWorkAllocation,
 } from '../utils/calculations';
 import {
   distributeWorkAllocation,
@@ -75,20 +81,57 @@ export function LabourHisaabProvider({ children }) {
   const rosterChain = useRef(Promise.resolve());
   const labourersHydrated = useRef(false);
 
+  // LH-ACTIVE-STATUS-CALC-01: Day-wise labourer active/inactive status list
+  const [dayStatusList, setDayStatusList] = useState([]);
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
       setIsLoading(true);
       try {
-        const [savedEntries, savedLabourers] = await Promise.all([
+        let [savedEntries, savedLabourers, savedDayStatus, savedPayments, savedExpenses] = await Promise.all([
           repo.init(),
           deviceStore.loadList(STORAGE_KEYS.labourers),
+          deviceStore.loadList(STORAGE_KEYS.dayStatus),
+          deviceStore.loadList(STORAGE_KEYS.payments),
+          deviceStore.loadList(STORAGE_KEYS.serviceExpenses),
         ]);
         if (cancelled) return;
-        console.log(`[LH-STORAGE] loaded entries=${savedEntries.length} labourers=${savedLabourers ? savedLabourers.length : 'none'}`);
+
+        savedEntries = savedEntries || [];
+        // Ensure historical October 2026 entry is present if missing or update rollup metadata
+        const octEntry = INITIAL_WORK_ENTRIES.find(e => e.id === 'WE_OCT_01');
+        if (octEntry) {
+          const existingOct = savedEntries.find(e => e.id === 'WE_OCT_01');
+          if (!existingOct) {
+            savedEntries = await repo.upsert(octEntry);
+          } else if (!existingOct.isRollup || !existingOct.allocations || !existingOct.allocations.length) {
+            savedEntries = await repo.upsert({ ...existingOct, ...octEntry });
+          }
+        }
+        console.log(`[LH-STORAGE] loaded entries=${savedEntries.length} labourers=${savedLabourers ? savedLabourers.length : 'none'} dayStatus=${savedDayStatus ? savedDayStatus.length : 'none'}`);
         setWorkEntries(savedEntries);
+
         // First launch has no saved roster: start from the default roster and save it once changed.
         if (savedLabourers && savedLabourers.length > 0) setLabourers(savedLabourers);
+        if (savedDayStatus && savedDayStatus.length > 0) setDayStatusList(savedDayStatus);
+
+        // Hydrate payments (use saved if present, else seed initial historical payments)
+        let paymentsToUse = savedPayments;
+        if (!paymentsToUse || paymentsToUse.length === 0) {
+          paymentsToUse = INITIAL_PAYMENTS;
+          deviceStore.saveList(STORAGE_KEYS.payments, paymentsToUse).catch(() => {});
+        }
+        setPayments(paymentsToUse);
+
+        // Hydrate service expenses (use saved if present, else seed initial historical expenses)
+        let expensesToUse = savedExpenses;
+        if (!expensesToUse || expensesToUse.length === 0) {
+          expensesToUse = INITIAL_EXPENSES;
+          deviceStore.saveList(STORAGE_KEYS.serviceExpenses, expensesToUse).catch(() => {});
+        }
+        setServiceExpenses(expensesToUse);
+
         setStorageReady(true);
       } catch (e) {
         console.log(`[LH-STORAGE] load FAILED: ${e?.message || e}`);
@@ -392,26 +435,142 @@ export function LabourHisaabProvider({ children }) {
   // -------------------------------------------------------------
   // 1. LABOURER CRUD OPERATIONS (Preserve Stable Local IDs)
   // -------------------------------------------------------------
-  const addLabourer = ({ name, phone = '', role = 'सामान्य मजदूर', notes = '' }) => {
+  const addLabourer = async ({
+    name,
+    phone = '',
+    role = 'सामान्य मजदूर',
+    notes = '',
+    isActive = true,
+    joinDate = selectedDate,
+    localCode = null,
+  }) => {
     if (!name || !name.trim()) throw new Error('मजदूर का नाम आवश्यक है।');
+    const cleanName = name.trim();
+    const cleanPhone = phone ? phone.trim() : '';
+
+    // Prevent duplicate registration: duplicate phone (if provided) or same name under selected contractor
+    const duplicate = (labourers || []).find(l => {
+      if (cleanPhone && l.phone && l.phone.trim() === cleanPhone) return true;
+      if (l.name.trim().toLowerCase() === cleanName.toLowerCase()) return true;
+      return false;
+    });
+    if (duplicate) {
+      const field = (cleanPhone && duplicate.phone && duplicate.phone.trim() === cleanPhone)
+        ? `मोबाइल नंबर (${cleanPhone})`
+        : `नाम (${cleanName})`;
+      throw new Error(`इस ${field} के साथ मजदूर पहले से दर्ज है (${duplicate.id} - ${duplicate.name})।`);
+    }
+
+    // Determine unique code: use provided localCode or generate sequential LH_LAB_XXX
+    let newId = localCode;
+    if (!newId || !newId.trim()) {
+      let maxNum = 0;
+      (allLabourers || []).forEach(l => {
+        const match = String(l.id).match(/LH_LAB_(\d+)/i);
+        if (match) {
+          const num = parseInt(match[1], 10);
+          if (num > maxNum) maxNum = num;
+        }
+      });
+      newId = maxNum > 0 ? `LH_LAB_${String(maxNum + 1).padStart(3, '0')}` : makeLabourerId();
+    }
+
     const nextNum = labourers.length + 1;
-    const newId = makeLabourerId(); // unique across phones (shared roster)
+    const effectiveDate = joinDate || selectedDate;
+    const initialActive = isActive !== false;
+
     const newLabourer = {
       id: newId,
       // Belongs to the contractor selected now; marked as a real person added on this phone.
       ...(scope.activeId ? { contractorId: scope.activeId } : {}),
       addedOnPhone: true,
-      name: name.trim(),
-      phone: phone.trim(),
-      role: role.trim(),
+      name: cleanName,
+      phone: cleanPhone,
+      role: role.trim() || 'सामान्य मजदूर',
       notes: notes.trim(),
-      joinDate: selectedDate,
-      isActive: true,
+      joinDate: effectiveDate,
+      isActive: initialActive,
       avatarColor: ['#F28C28', '#137A38', '#2563EB', '#9333EA', '#D97706'][nextNum % 5],
     };
 
-    setLabourers(prev => [...prev, newLabourer]);
+    const nextLabourers = [...allLabourers, newLabourer];
+    setLabourers(nextLabourers);
     labourDatabaseService.addLabourer(newLabourer).catch(() => {});
+
+    // Save full roster to durable device storage
+    deviceStore.saveList(STORAGE_KEYS.labourers, nextLabourers).catch(err => {
+      console.warn('[LH-STORAGE] labourers save failed:', err);
+    });
+
+    // Initial date-wise status for effective working date
+    const statusKey = makeDayStatusKey(scope.activeId, effectiveDate, newId);
+    const statusItem = {
+      id: statusKey,
+      contractorId: scope.activeId || null,
+      date: effectiveDate,
+      labourerId: newId,
+      isActive: initialActive,
+      updatedAt: new Date().toISOString(),
+    };
+    const nextDayStatusList = upsertById(dayStatusList, statusItem);
+    setDayStatusList(nextDayStatusList);
+    deviceStore.saveList(STORAGE_KEYS.dayStatus, nextDayStatusList).catch(() => {});
+
+    // If active and work entries exist on effectiveDate, redistribute
+    if (initialActive) {
+      const updatedMap = { ...dayStatusMap, [statusKey]: true };
+      const dayEntries = allWorkEntries.filter(e => e.date === effectiveDate && inScopeNow(e));
+      if (dayEntries.length > 0) {
+        for (const entry of dayEntries) {
+          const existingParticipants = (Array.isArray(entry.participatingLabourerIds) && entry.participatingLabourerIds.length > 0)
+            ? entry.participatingLabourerIds
+            : (entry.allocations?.map(a => a.labourerId) || labourers.map(l => l.id));
+
+          const participants = existingParticipants.includes(newId)
+            ? existingParticipants
+            : [...existingParticipants, newId];
+
+          const activeParticipants = participants.filter(pId =>
+            isLabourerActiveOnDay(updatedMap, entry.contractorId || scope.activeId, effectiveDate, pId, true)
+          );
+
+          const newAllocations = distributeDayWorkAllocation(entry.totalAmount, participants, activeParticipants);
+
+          const updatedEntry = {
+            ...entry,
+            participatingLabourerIds: participants,
+            allocations: newAllocations,
+            updatedAt: new Date().toISOString(),
+          };
+
+          await repo.upsert(updatedEntry);
+          labourDatabaseService.updateWorkEntry(entry.id, updatedEntry).catch(() => {});
+        }
+        showSaved(repo.list());
+      }
+    }
+
+    // Server synchronization if online
+    if (isCloudConfigured && cloudUserRef.current && scope.activeId) {
+      try {
+        const { data: createData, error: createError } = await supabase.rpc('lh_create_labourer', {
+          p_contractor: scope.activeId,
+          p_local_id: newId,
+          p_name: cleanName,
+          p_phone: cleanPhone || null,
+          p_role: role.trim() || 'सामान्य मजदूर',
+          p_notes: notes.trim() || null,
+          p_is_active: initialActive,
+          p_join_date: effectiveDate,
+        });
+        if (!createError && createData?.id) {
+          newLabourer.serverId = createData.id;
+        }
+      } catch (syncErr) {
+        console.warn('[LH-SUPABASE] Sync error during addLabourer:', syncErr);
+      }
+    }
+
     return newLabourer;
   };
 
@@ -424,11 +583,106 @@ export function LabourHisaabProvider({ children }) {
     return true;
   };
 
-  const toggleLabourerStatus = (id) => {
-    setLabourers(prev =>
-      prev.map(lab => (lab.id === id && inScopeNow(lab) ? { ...lab, isActive: !lab.isActive } : lab))
-    );
+  // LH-ACTIVE-STATUS-CALC-01: Day-wise status mapping & date-specific query
+  const dayStatusMap = useMemo(() => {
+    const m = {};
+    (dayStatusList || []).forEach(item => {
+      if (item && item.id) m[item.id] = item.isActive;
+    });
+    return m;
+  }, [dayStatusList]);
+
+  const isLabourerActiveOnDate = (labourerId, date = selectedDate) => {
+    const lab = allLabourers.find(l => l.id === labourerId);
+    const defaultActive = lab?.isActive ?? true;
+    return isLabourerActiveOnDay(dayStatusMap, scope.activeId, date, labourerId, defaultActive);
+  };
+
+  const toggleLabourerStatus = async (id, date = selectedDate) => {
+    const currentActive = isLabourerActiveOnDate(id, date);
+    const nextActive = !currentActive;
+    const statusKey = makeDayStatusKey(scope.activeId, date, id);
+
+    const statusItem = {
+      id: statusKey,
+      contractorId: scope.activeId || null,
+      date,
+      labourerId: id,
+      isActive: nextActive,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const nextDayStatusList = upsertById(dayStatusList, statusItem);
+    setDayStatusList(nextDayStatusList);
+
+    // Persist day-wise status to durable device storage
+    deviceStore.saveList(STORAGE_KEYS.dayStatus, nextDayStatusList).catch(err => {
+      console.warn('[LH-STORAGE] dayStatus save failed:', err);
+    });
+
+    // Synchronize to Supabase if signed in and contractor selected
+    if (isCloudConfigured && cloudUserRef.current && scope.activeId) {
+      try {
+        const { error: rpcErr } = await supabase.rpc('lh_set_labourer_day_status', {
+          p_contractor: scope.activeId,
+          p_work_date: date,
+          p_labourer_id: String(id),
+          p_is_active: nextActive,
+          p_reason: 'Mobile app status toggle',
+        });
+        if (rpcErr) {
+          console.warn('[LH-SUPABASE] lh_set_labourer_day_status RPC error, falling back:', rpcErr);
+          const lab = allLabourers.find(l => l.id === id);
+          const labUuid = lab?.serverId || (String(id).includes('-') && String(id).length === 36 ? id : null);
+          if (labUuid) {
+            await supabase.from('labour_daily_labourer_status').upsert({
+              contractor_id: scope.activeId,
+              work_date: date,
+              labourer_id: labUuid,
+              is_active: nextActive,
+              updated_at: new Date().toISOString(),
+            }, { onConflict: 'contractor_id,work_date,labourer_id' });
+          }
+        }
+      } catch (cloudErr) {
+        console.warn('[LH-SUPABASE] Sync error during toggle:', cloudErr);
+      }
+    }
+
+    // Also update in-memory database service
     labourDatabaseService.toggleLabourerActive(id).catch(() => {});
+
+    // Create updated map for immediate synchronous redistribution
+    const updatedMap = { ...dayStatusMap, [statusKey]: nextActive };
+
+    // Redistribute day's work entries
+    const dayEntries = allWorkEntries.filter(e => e.date === date && inScopeNow(e));
+    if (dayEntries.length > 0) {
+      for (const entry of dayEntries) {
+        const participants = (Array.isArray(entry.participatingLabourerIds) && entry.participatingLabourerIds.length > 0)
+          ? entry.participatingLabourerIds
+          : (entry.allocations?.map(a => a.labourerId) || labourers.map(l => l.id));
+
+        const activeParticipants = participants.filter(pId =>
+          isLabourerActiveOnDay(updatedMap, entry.contractorId || scope.activeId, date, pId, true)
+        );
+
+        const newAllocations = distributeDayWorkAllocation(entry.totalAmount, participants, activeParticipants);
+
+        const updatedEntry = {
+          ...entry,
+          allocations: newAllocations,
+          updatedAt: new Date().toISOString(),
+        };
+
+        await repo.upsert(updatedEntry);
+        labourDatabaseService.updateWorkEntry(entry.id, updatedEntry).catch(() => {});
+      }
+
+      showSaved(repo.list());
+    }
+
+    return nextActive;
   };
 
   const updateLabourer = (id, updates) => {
@@ -627,7 +881,11 @@ export function LabourHisaabProvider({ children }) {
       createdAt: new Date().toISOString(),
     };
 
-    setPayments(prev => [newPayment, ...prev]);
+    setPayments(prev => {
+      const next = [newPayment, ...prev];
+      deviceStore.saveList(STORAGE_KEYS.payments, next).catch(() => {});
+      return next;
+    });
     labourDatabaseService.savePayment(newPayment).catch(() => {});
     return newPayment;
   };
@@ -647,20 +905,30 @@ export function LabourHisaabProvider({ children }) {
       };
     });
 
-    setPayments(prev => [...newPayments, ...prev]);
+    setPayments(prev => {
+      const next = [...newPayments, ...prev];
+      deviceStore.saveList(STORAGE_KEYS.payments, next).catch(() => {});
+      return next;
+    });
     newPayments.forEach(p => labourDatabaseService.savePayment(p).catch(() => {}));
     return newPayments;
   };
 
   const updatePayment = (id, updates) => {
-    setPayments(prev =>
-      prev.map(p => (p.id === id ? { ...p, ...updates, updatedAt: new Date().toISOString() } : p))
-    );
+    setPayments(prev => {
+      const next = prev.map(p => (p.id === id ? { ...p, ...updates, updatedAt: new Date().toISOString() } : p));
+      deviceStore.saveList(STORAGE_KEYS.payments, next).catch(() => {});
+      return next;
+    });
     labourDatabaseService.updatePayment(id, updates).catch(() => {});
   };
 
   const deletePayment = (id) => {
-    setPayments(prev => prev.filter(p => p.id !== id));
+    setPayments(prev => {
+      const next = prev.filter(p => p.id !== id);
+      deviceStore.saveList(STORAGE_KEYS.payments, next).catch(() => {});
+      return next;
+    });
     labourDatabaseService.deletePayment(id).catch(() => {});
   };
 
@@ -692,14 +960,18 @@ export function LabourHisaabProvider({ children }) {
       createdAt: new Date().toISOString(),
     };
 
-    setServiceExpenses(prev => [newExpense, ...prev]);
+    setServiceExpenses(prev => {
+      const next = [newExpense, ...prev];
+      deviceStore.saveList(STORAGE_KEYS.serviceExpenses, next).catch(() => {});
+      return next;
+    });
     labourDatabaseService.saveServiceExpense(newExpense).catch(() => {});
     return newExpense;
   };
 
   const updateServiceExpense = (id, updates) => {
-    setServiceExpenses(prev =>
-      prev.map(exp => {
+    setServiceExpenses(prev => {
+      const next = prev.map(exp => {
         if (exp.id !== id) return exp;
         const merged = { ...exp, ...updates };
         const deductions = distributeExpenseDeduction(
@@ -708,12 +980,18 @@ export function LabourHisaabProvider({ children }) {
           merged.allocatedLabourerIds || []
         );
         return { ...merged, deductions, updatedAt: new Date().toISOString() };
-      })
-    );
+      });
+      deviceStore.saveList(STORAGE_KEYS.serviceExpenses, next).catch(() => {});
+      return next;
+    });
   };
 
   const deleteServiceExpense = (id) => {
-    setServiceExpenses(prev => prev.filter(e => e.id !== id));
+    setServiceExpenses(prev => {
+      const next = prev.filter(e => e.id !== id);
+      deviceStore.saveList(STORAGE_KEYS.serviceExpenses, next).catch(() => {});
+      return next;
+    });
     labourDatabaseService.deleteServiceExpense(id).catch(() => {});
   };
 
@@ -727,8 +1005,10 @@ export function LabourHisaabProvider({ children }) {
       payments,
       serviceExpenses,
       labourers,
+      dayStatusMap,
+      contractorId: scope.activeId,
     });
-  }, [selectedDate, workEntries, payments, serviceExpenses, labourers]);
+  }, [selectedDate, workEntries, payments, serviceExpenses, labourers, dayStatusMap, scope.activeId]);
 
   // Consolidated Daily Ledger for Selected Date
   const getDailyLedger = (date = selectedDate) => {
@@ -793,7 +1073,7 @@ export function LabourHisaabProvider({ children }) {
         labourerId: lab.id,
         labourerName: lab.name,
         labourerPhone: lab.phone,
-        isActive: lab.isActive,
+        isActive: isLabourerActiveOnDate(lab.id, date),
         date,
         earned: Math.round(earned * 100) / 100,
         paid: Math.round(paid * 100) / 100,
@@ -831,37 +1111,43 @@ export function LabourHisaabProvider({ children }) {
     let overallPaid = 0;
     let overallDeductions = 0;
     let overallWeightKg = 0;
+    let rollupWorkingDays = 0;
     const workingDaysSet = new Set();
 
     monthWork.forEach(e => {
       overallWeightKg += (Number(e.totalWeightKg || e.totalKg) || 0);
-      workingDaysSet.add(e.date);
+      if (e.workingDays) {
+        rollupWorkingDays += (Number(e.workingDays) || 0);
+      } else if (e.date) {
+        workingDaysSet.add(e.date);
+      }
     });
+
+    const totalWorkingDays = Math.max(workingDaysSet.size, rollupWorkingDays);
 
     const individualSummaries = targetLabourers.map(lab => {
       const labWorkingDays = new Set();
+      let labRollupDays = 0;
 
       // Earned from allocations
       let labEarned = 0;
       monthWork.forEach(wEntry => {
         const participants = wEntry.participatingLabourerIds || [];
         if (participants.includes(lab.id)) {
-          labWorkingDays.add(wEntry.date);
+          if (wEntry.workingDays) {
+            labRollupDays += (Number(wEntry.workingDays) || 0);
+          } else if (wEntry.date) {
+            labWorkingDays.add(wEntry.date);
+          }
           const share = (wEntry.allocations?.find(a => a.labourerId === lab.id)?.allocatedAmount)
             || (Number(wEntry.totalAmount) / (participants.length || 1));
           labEarned += share;
         }
       });
 
-      // Payments
+      // Payments - STRICTLY DO NOT count payment dates as working days
       const labPaid = monthPayments
-        .filter(p => {
-          if (p.labourerId === lab.id) {
-            labWorkingDays.add(p.date);
-            return true;
-          }
-          return false;
-        })
+        .filter(p => p.labourerId === lab.id)
         .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
       // Service Deductions
@@ -888,7 +1174,7 @@ export function LabourHisaabProvider({ children }) {
         labourerPhone: lab.phone,
         isActive: lab.isActive,
         yearMonth,
-        workingDays: labWorkingDays.size,
+        workingDays: Math.max(labWorkingDays.size, labRollupDays),
         totalLabourEarned: Math.round(labEarned * 100) / 100,
         totalAmountPaid: Math.round(labPaid * 100) / 100,
         totalAllocatedServiceExpenses: Math.round(labDeductions * 100) / 100,
@@ -920,10 +1206,13 @@ export function LabourHisaabProvider({ children }) {
       sortedSummaries.reverse();
     }
 
+    const labourersWorked = individualSummaries.filter(l => (l.totalLabourEarned || 0) > 0).length;
+
     return {
       yearMonth,
       targetLabourerId,
-      totalWorkingDays: workingDaysSet.size,
+      totalWorkingDays,
+      labourersWorked,
       totalWeightProcessedKg: Math.round(overallWeightKg * 100) / 100,
       totalLabourEarned: Math.round(overallEarned * 100) / 100,
       totalPaymentsMade: Math.round(overallPaid * 100) / 100,
@@ -935,30 +1224,96 @@ export function LabourHisaabProvider({ children }) {
   };
 
   const getDailyReport = (date = selectedDate) => {
-    return labourDatabaseService.getDailyReport(date);
+    return calculatePeriodReport({
+      filterType: 'daily',
+      referenceDate: date,
+      workEntries,
+      payments,
+      serviceExpenses,
+      labourers,
+    });
   };
 
   const getWeeklyReport = (params = {}) => {
-    return labourDatabaseService.getWeeklyReport({
-      referenceDate: selectedDate,
-      ...params,
+    return calculatePeriodReport({
+      filterType: 'weekly',
+      referenceDate: params.referenceDate || selectedDate,
+      startDate: params.startDate,
+      endDate: params.endDate,
+      workEntries,
+      payments,
+      serviceExpenses,
+      labourers,
     });
   };
 
   const getPaymentLedger = (params = {}) => {
-    return labourDatabaseService.getPaymentLedger({
-      referenceDate: selectedDate,
-      yearMonth: selectedMonth,
-      ...params,
-    });
+    const filterType = params.filterType || 'monthly';
+    const refDate = params.referenceDate || selectedDate;
+    const yMonth = params.yearMonth || selectedMonth;
+    const sDate = params.startDate;
+    const eDate = params.endDate;
+
+    let filtered = [];
+    if (filterType === 'daily') {
+      filtered = payments.filter(p => p.date === refDate);
+    } else if (filterType === 'weekly' && sDate && eDate) {
+      filtered = payments.filter(p => p.date >= sDate && p.date <= eDate);
+    } else {
+      filtered = payments.filter(p => (p.date || '').startsWith(yMonth));
+    }
+    const totalPaid = filtered.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+    return {
+      totalPaid,
+      count: filtered.length,
+      items: filtered,
+    };
   };
 
   const getServiceExpenseReport = (params = {}) => {
-    return labourDatabaseService.getServiceExpenseReport({
-      referenceDate: selectedDate,
-      yearMonth: selectedMonth,
-      ...params,
+    const filterType = params.filterType || 'monthly';
+    const refDate = params.referenceDate || selectedDate;
+    const yMonth = params.yearMonth || selectedMonth;
+    const sDate = params.startDate;
+    const eDate = params.endDate;
+
+    let filtered = [];
+    if (filterType === 'daily') {
+      filtered = serviceExpenses.filter(e => e.date === refDate);
+    } else if (filterType === 'weekly' && sDate && eDate) {
+      filtered = serviceExpenses.filter(e => e.date >= sDate && e.date <= eDate);
+    } else {
+      filtered = serviceExpenses.filter(e => (e.date || '').startsWith(yMonth));
+    }
+
+    let totalAmount = 0;
+    let contractorBorne = 0;
+    let labourerDeductions = 0;
+    const catTotals = { food_meals: 0, tea_breakfast: 0, transportation: 0, accommodation: 0, other: 0 };
+
+    filtered.forEach(exp => {
+      const amt = Number(exp.amount) || 0;
+      totalAmount += amt;
+      if (catTotals[exp.category] !== undefined) {
+        catTotals[exp.category] += amt;
+      } else {
+        catTotals.other += amt;
+      }
+      if (exp.allocationType === 'contractor_expense') {
+        contractorBorne += amt;
+      } else {
+        labourerDeductions += amt;
+      }
     });
+
+    return {
+      totalAmount,
+      contractorBorne,
+      labourerDeductions,
+      count: filtered.length,
+      catTotals,
+      items: filtered,
+    };
   };
 
   const getLabourerStatementMemo = (labourerId, month = selectedMonth) => {
@@ -986,7 +1341,20 @@ export function LabourHisaabProvider({ children }) {
   // -------------------------------------------------------------
   // 7. MONTHLY SETTLEMENT & ACCOUNT CLOSING (LH-SETTLEMENT-01)
   // -------------------------------------------------------------
+  const getPeriodSettlementMemo = async (periodType = 'monthly', params = {}) => {
+    labourDatabaseService.workEntries = [...workEntries];
+    labourDatabaseService.payments = [...payments];
+    labourDatabaseService.serviceExpenses = [...serviceExpenses];
+    labourDatabaseService.labourers = [...labourers];
+    return await labourDatabaseService.getPeriodSettlement(periodType, params);
+  };
+
   const getMonthlySettlementMemo = async (month = selectedMonth, targetLabourerId = null) => {
+    // Keep in-memory database service synchronized with durable state
+    labourDatabaseService.workEntries = [...workEntries];
+    labourDatabaseService.payments = [...payments];
+    labourDatabaseService.serviceExpenses = [...serviceExpenses];
+    labourDatabaseService.labourers = [...labourers];
     return await labourDatabaseService.getMonthlySettlement(month, targetLabourerId);
   };
 
@@ -1081,6 +1449,9 @@ export function LabourHisaabProvider({ children }) {
     addLabourer,
     renameLabourer,
     toggleLabourerStatus,
+    isLabourerActiveOnDate,
+    dayStatusList,
+    dayStatusMap,
     updateLabourer,
     updateWorkRate,
     resetWorkRates,
@@ -1101,6 +1472,7 @@ export function LabourHisaabProvider({ children }) {
     getOfflineDiagnostics,
 
     // Settlement Operations (LH-SETTLEMENT-01)
+    getPeriodSettlement: getPeriodSettlementMemo,
     getMonthlySettlement: getMonthlySettlementMemo,
     confirmSettlementStatus: confirmSettlementStatusMemo,
     closeMonthAndCarryForward: closeMonthAndCarryForwardMemo,

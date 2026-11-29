@@ -11,6 +11,7 @@ import {
   TODAY_DATE,
 } from '../constants/initialData.js';
 import { supabase } from './supabase.js';
+import { validateWorkEntryAccounting, isRollupWorkEntry, calculateExpenseDeductionForLabourer } from '../utils/calculations.js';
 
 /**
  * Distributes a total work amount equally among selected labourers with penny-perfect rounding.
@@ -80,7 +81,7 @@ export function distributeExpenseDeduction(totalAmount, allocationType, labourer
   return deductions;
 }
 
-class LabourDatabaseService {
+export class LabourDatabaseService {
   constructor() {
     // In-memory backing store synced with database
     this.labourers = JSON.parse(JSON.stringify(INITIAL_LABOURERS));
@@ -315,6 +316,27 @@ class LabourDatabaseService {
       throw new Error('कार्य प्रविष्टि की राशि और दर 0 या उससे अधिक मान्य संख्या होनी चाहिए।');
     }
 
+    // LH-SYNC-VALIDATION-FIX-06: Accounting integrity validation
+    const candidateEntry = {
+      date,
+      categoryId: categoryId || workType || 'mix',
+      rate: effectiveRate,
+      unit: unit || rateInfo?.unit || 'per_100_kg',
+      type: type || rateInfo?.type || 'weight',
+      bagLines,
+      totalBags: Number(totalBags) || 0,
+      totalKg: Number(totalWeightKg) || 0,
+      totalBatches: Number(totalBatches) || 0,
+      totalAmount: numAmount,
+      workingDays: arguments[0]?.workingDays,
+      isRollup: arguments[0]?.isRollup,
+      notes,
+    };
+    const validation = validateWorkEntryAccounting(candidateEntry);
+    if (!validation.isValid) {
+      throw new Error(validation.error);
+    }
+
     const workEntryId = `WE_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
     const newEntry = {
       id: workEntryId,
@@ -365,6 +387,19 @@ class LabourDatabaseService {
     const entry = this.workEntries[index];
     const updatedAmount = updates.totalAmount !== undefined ? Number(updates.totalAmount) : entry.totalAmount;
     const updatedParticipants = updates.participatingLabourerIds || entry.participatingLabourerIds || [];
+
+    // LH-SYNC-VALIDATION-FIX-06: Accounting integrity validation on update
+    const candidateUpdated = {
+      ...entry,
+      ...updates,
+      totalAmount: updatedAmount,
+      totalKg: updates.totalWeightKg !== undefined ? updates.totalWeightKg : (updates.totalKg !== undefined ? updates.totalKg : (entry.totalWeightKg || entry.totalKg)),
+      participatingLabourerIds: updatedParticipants,
+    };
+    const validation = validateWorkEntryAccounting(candidateUpdated);
+    if (!validation.isValid) {
+      throw new Error(validation.error);
+    }
 
     // Update work entry
     this.workEntries[index] = {
@@ -665,33 +700,38 @@ class LabourDatabaseService {
     let overallWeightKg = 0;
     const workingDaysSet = new Set();
 
+    let rollupWorkingDays = 0;
     monthWork.forEach(e => {
       overallWeightKg += (Number(e.totalWeightKg) || 0);
-      workingDaysSet.add(e.date);
+      if (e.workingDays) {
+        rollupWorkingDays += (Number(e.workingDays) || 0);
+      } else if (e.date) {
+        workingDaysSet.add(e.date);
+      }
     });
+    const totalWorkingDays = Math.max(workingDaysSet.size, rollupWorkingDays);
 
     const individualSummaries = targetLabourers.map(lab => {
       const labWorkingDays = new Set();
+      let labRollupDays = 0;
 
       // Earned from allocations
       const labAllocations = this.workAllocations.filter(wa => {
         const wEntry = monthWork.find(e => e.id === wa.workEntryId);
         if (wa.labourerId === lab.id && wEntry) {
-          labWorkingDays.add(wEntry.date);
+          if (wEntry.workingDays) {
+            labRollupDays += (Number(wEntry.workingDays) || 0);
+          } else if (wEntry.date) {
+            labWorkingDays.add(wEntry.date);
+          }
           return true;
         }
         return false;
       });
       const labEarned = labAllocations.reduce((sum, a) => sum + (Number(a.allocatedAmount) || 0), 0);
 
-      // Paid
-      const labPayments = monthPayments.filter(p => {
-        if (p.labourerId === lab.id) {
-          labWorkingDays.add(p.date);
-          return true;
-        }
-        return false;
-      });
+      // Paid - STRICTLY do not count payment dates as working days
+      const labPayments = monthPayments.filter(p => p.labourerId === lab.id);
       const labPaid = labPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
       // Deductions
@@ -715,7 +755,7 @@ class LabourDatabaseService {
         labourerPhone: lab.phone,
         isActive: lab.isActive,
         yearMonth,
-        workingDays: labWorkingDays.size,
+        workingDays: Math.max(labWorkingDays.size, labRollupDays),
         totalLabourEarned: Math.round(labEarned * 100) / 100,
         totalAmountPaid: Math.round(labPaid * 100) / 100,
         totalAllocatedServiceExpenses: Math.round(labDeductions * 100) / 100,
@@ -752,7 +792,7 @@ class LabourDatabaseService {
     return {
       yearMonth,
       targetLabourerId: labourerId,
-      totalWorkingDays: workingDaysSet.size,
+      totalWorkingDays,
       totalWeightProcessedKg: Math.round(overallWeightKg * 100) / 100,
       totalLabourEarned: Math.round(overallEarned * 100) / 100,
       totalPaymentsMade: Math.round(overallPaid * 100) / 100,
@@ -863,14 +903,20 @@ class LabourDatabaseService {
     let totalLabourEarned = 0;
     let totalWeightProcessedKg = 0;
     let totalWorkBags = 0;
+    let rollupWorkingDays = 0;
     const workingDaysSet = new Set();
 
     weekWork.forEach(e => {
       totalLabourEarned += (Number(e.totalAmount) || 0);
       totalWeightProcessedKg += (Number(e.totalWeightKg || e.totalKg) || 0);
       totalWorkBags += (Number(e.totalBags) || 0);
-      workingDaysSet.add(e.date);
+      if (e.workingDays) {
+        rollupWorkingDays += (Number(e.workingDays) || 0);
+      } else if (e.date) {
+        workingDaysSet.add(e.date);
+      }
     });
+    const totalWorkingDays = Math.max(workingDaysSet.size, rollupWorkingDays);
 
     const totalPaymentsMade = weekPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
@@ -895,11 +941,16 @@ class LabourDatabaseService {
     const labourerSummaries = this.labourers.map(lab => {
       let earned = 0;
       const labDays = new Set();
+      let labRollupDays = 0;
 
       weekWork.forEach(w => {
         const participants = w.participatingLabourerIds || [];
         if (participants.includes(lab.id)) {
-          labDays.add(w.date);
+          if (w.workingDays) {
+            labRollupDays += (Number(w.workingDays) || 0);
+          } else if (w.date) {
+            labDays.add(w.date);
+          }
           const explicit = (w.allocations || []).find(a => a.labourerId === lab.id);
           if (explicit) {
             earned += (Number(explicit.allocatedAmount) || 0);
@@ -926,7 +977,7 @@ class LabourDatabaseService {
         labourerId: lab.id,
         labourerName: lab.name,
         phone: lab.phone,
-        workingDays: labDays.size,
+        workingDays: Math.max(labDays.size, labRollupDays),
         totalLabourEarned: Math.round(earned * 100) / 100,
         totalAmountPaid: Math.round(paid * 100) / 100,
         totalAllocatedServiceExpenses: Math.round(deductions * 100) / 100,
@@ -939,7 +990,7 @@ class LabourDatabaseService {
       startDate,
       endDate,
       label,
-      totalWorkingDays: workingDaysSet.size,
+      totalWorkingDays,
       totalWorkCompleted: weekWork.length,
       totalWeightProcessedKg: Math.round(totalWeightProcessedKg * 100) / 100,
       totalWorkBags,
@@ -1089,25 +1140,66 @@ class LabourDatabaseService {
   // =========================================================================
 
   /**
-   * Generates or retrieves full monthly settlement review for all or individual labourers.
+   * Generates or retrieves settlement review for Daily, Weekly, or Monthly periods.
    */
-  async getMonthlySettlement(yearMonth = '2026-10', targetLabourerId = null) {
-    const monthWork = this.workEntries.filter(e => (e.date || '').startsWith(yearMonth));
-    const monthPayments = this.payments.filter(p => (p.date || '').startsWith(yearMonth));
-    const monthExpenses = this.serviceExpenses.filter(e => (e.date || '').startsWith(yearMonth));
+  async getPeriodSettlement(periodType = 'monthly', params = {}) {
+    const {
+      yearMonth = '2026-10',
+      date = null,
+      startDate = null,
+      endDate = null,
+      targetLabourerId = null,
+    } = params;
+
+    let periodWork = [];
+    let periodPayments = [];
+    let periodExpenses = [];
+    let periodLabel = '';
+    let periodKey = '';
+
+    if (periodType === 'daily') {
+      const targetDate = date || '2026-11-24';
+      periodWork = this.workEntries.filter(e => e.date === targetDate);
+      periodPayments = this.payments.filter(p => p.date === targetDate);
+      periodExpenses = this.serviceExpenses.filter(e => e.date === targetDate);
+      periodLabel = `आज (${targetDate})`;
+      periodKey = targetDate;
+    } else if (periodType === 'weekly') {
+      const s = startDate;
+      const e = endDate;
+      periodWork = (s && e)
+        ? this.workEntries.filter(w => w.date >= s && w.date <= e)
+        : this.workEntries;
+      periodPayments = (s && e)
+        ? this.payments.filter(p => p.date >= s && p.date <= e)
+        : this.payments;
+      periodExpenses = (s && e)
+        ? this.serviceExpenses.filter(x => x.date >= s && x.date <= e)
+        : this.serviceExpenses;
+      periodLabel = (s && e) ? `सप्ताह (${s} से ${e})` : 'साप्ताहिक सेटलमेंट';
+      periodKey = (s && e) ? `${s}_${e}` : 'weekly';
+    } else {
+      // Monthly
+      const ym = yearMonth || '2026-10';
+      periodWork = this.workEntries.filter(e => (e.date || '').startsWith(ym));
+      periodPayments = this.payments.filter(p => (p.date || '').startsWith(ym));
+      periodExpenses = this.serviceExpenses.filter(e => (e.date || '').startsWith(ym));
+      periodLabel = ym;
+      periodKey = ym;
+    }
 
     const targetLabourers = targetLabourerId
       ? this.labourers.filter(l => l.id === targetLabourerId)
       : this.labourers;
 
-    const settlementMeta = this.monthlySettlements[yearMonth] || {
+    const settlementMeta = this.monthlySettlements[periodKey] || this.monthlySettlements[yearMonth] || {
       status: 'Open',
       closedAt: null,
       closedBy: null,
       notes: '',
     };
 
-    const monthOpeningMap = this.openingBalances[yearMonth] || {};
+    const monthOpeningMap = (periodType === 'monthly') ? (this.openingBalances[yearMonth] || {}) : {};
 
     let totalOpening = 0;
     let totalEarnings = 0;
@@ -1116,49 +1208,67 @@ class LabourDatabaseService {
     let totalClosing = 0;
     let totalPayableRemaining = 0;
     let totalAdvanceOutstanding = 0;
+    let rollupWorkingDays = 0;
     const workingDaysSet = new Set();
     let totalWeightKg = 0;
 
-    monthWork.forEach(e => {
-      workingDaysSet.add(e.date);
+    periodWork.forEach(e => {
+      if (e.workingDays) {
+        rollupWorkingDays += (Number(e.workingDays) || 0);
+      } else if (e.date) {
+        workingDaysSet.add(e.date);
+      }
       totalWeightKg += (Number(e.totalWeightKg || e.totalKg) || 0);
     });
+    const totalWorkingDays = Math.max(workingDaysSet.size, rollupWorkingDays);
 
     const items = targetLabourers.map(lab => {
       const openingBalance = monthOpeningMap[lab.id] !== undefined
         ? Number(monthOpeningMap[lab.id])
         : 0;
 
-      // Earnings in this month
+      // Earnings in this period
       let earned = 0;
       const labDays = new Set();
-      monthWork.forEach(w => {
+      let labRollupDays = 0;
+      periodWork.forEach(w => {
         const participants = w.participatingLabourerIds || [];
-        if (participants.includes(lab.id)) {
-          labDays.add(w.date);
+        const isParticipant = participants.length === 0 || participants.includes(lab.id);
+        if (isParticipant) {
+          if (w.workingDays) {
+            labRollupDays += (Number(w.workingDays) || 0);
+          } else if (w.date) {
+            labDays.add(w.date);
+          }
           const explicit = (w.allocations || []).find(a => a.labourerId === lab.id);
           if (explicit) {
             earned += (Number(explicit.allocatedAmount) || 0);
           } else {
-            earned += ((Number(w.totalAmount) || 0) / (participants.length || 1));
+            const count = participants.length > 0 ? participants.length : 1;
+            earned += ((Number(w.totalAmount) || 0) / count);
           }
         }
       });
 
-      // Payments in this month
-      const paid = monthPayments
+      // Payments in this period
+      const paid = periodPayments
         .filter(p => p.labourerId === lab.id)
         .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
-      // Deductions in this month
-      const deductions = this.expenseAllocations
+      // Deductions in this period (contractor-borne expenses must NOT be deducted)
+      let deductions = this.expenseAllocations
         .filter(ea => {
-          const exp = monthExpenses.find(e => e.id === ea.expenseId);
+          const exp = periodExpenses.find(e => e.id === ea.expenseId);
           return ea.labourerId === lab.id && exp;
         })
         .reduce((sum, ea) => sum + (Number(ea.deductionAmount) || 0), 0);
 
-      // Closing Balance = Opening Balance + Current Month Earnings − Payments Made − Allocated Deductions
+      // Fallback deduction computation if expenseAllocations array is not explicitly populated
+      if (deductions === 0 && periodExpenses.length > 0) {
+        deductions = periodExpenses.reduce((sum, exp) => sum + calculateExpenseDeductionForLabourer(exp, lab.id), 0);
+      }
+
+      // Closing Balance = Opening Balance + Earned Wages − Payments Made − Allocated Deductions
       const closingBalance = Math.round(
         (openingBalance + earned - paid - deductions) * 100
       ) / 100;
@@ -1169,8 +1279,10 @@ class LabourDatabaseService {
           itemStatus = 'Settled';
         } else if (paid > 0 || deductions > 0) {
           itemStatus = 'Partially Settled';
+        } else if (openingBalance !== 0 || earned > 0) {
+          itemStatus = 'Pending';
         } else {
-          itemStatus = 'Open';
+          itemStatus = 'Settled';
         }
       }
 
@@ -1190,8 +1302,9 @@ class LabourDatabaseService {
         labourerId: lab.id,
         labourerName: lab.name,
         labourerPhone: lab.phone,
+        periodType,
         yearMonth,
-        workingDays: labDays.size,
+        workingDays: Math.max(labDays.size, labRollupDays),
         openingBalance: Math.round(openingBalance * 100) / 100,
         currentEarnings: Math.round(earned * 100) / 100,
         paymentsMade: Math.round(paid * 100) / 100,
@@ -1203,18 +1316,20 @@ class LabourDatabaseService {
       };
     });
 
-    const contractorExpenses = monthExpenses
+    const contractorExpenses = periodExpenses
       .filter(e => e.allocationType === 'contractor_expense')
       .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
 
     return {
+      periodType,
+      periodLabel,
       yearMonth,
       status: settlementMeta.status,
       closedAt: settlementMeta.closedAt,
       closedBy: settlementMeta.closedBy,
       notes: settlementMeta.notes,
       totalLabourers: targetLabourers.length,
-      totalWorkingDays: workingDaysSet.size,
+      totalWorkingDays,
       totalWeightProcessedKg: Math.round(totalWeightKg * 100) / 100,
       totalOpeningBalance: Math.round(totalOpening * 100) / 100,
       totalEarnings: Math.round(totalEarnings * 100) / 100,
@@ -1226,6 +1341,13 @@ class LabourDatabaseService {
       totalAdvanceOutstanding: Math.round(totalAdvanceOutstanding * 100) / 100,
       items,
     };
+  }
+
+  /**
+   * Generates or retrieves full monthly settlement review for all or individual labourers.
+   */
+  async getMonthlySettlement(yearMonth = '2026-10', targetLabourerId = null) {
+    return this.getPeriodSettlement('monthly', { yearMonth, targetLabourerId });
   }
 
   /**
@@ -1291,6 +1413,7 @@ class LabourDatabaseService {
 
     return {
       success: true,
+      status: 'Closed',
       closedYearMonth: yearMonth,
       nextYearMonth,
       carriedCount: settlement.items.length,

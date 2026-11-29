@@ -16,6 +16,8 @@
 //  - The server re-checks everything (access rules, amount = rate × quantity, closed months);
 //    a rejected entry is reported and retried next time, never marked as synced.
 
+import { isRollupWorkEntry, validateWorkEntryAccounting } from '../utils/calculations.js';
+
 export const SYNC_KEYS = {
   state: '@labourhisaab/v1/sync_state',     // items: [{ id: localEntryId, serverId, hash, syncedAt }]
   deletes: '@labourhisaab/v1/sync_deletes', // items: [{ id: serverId }]
@@ -255,6 +257,7 @@ export function labourerRow(contractorId, lab, today) {
  * represented (e.g. unknown unit or a labourer the server does not know).
  */
 export function planEntry(entry, { serverId, contractorId, rate, labourerIds }) {
+  const isRollup = isRollupWorkEntry(entry);
   const unit = serverUnitFor(entry.unit);
   if (!unit) throw new Error(`Unknown work unit "${entry.unit}".`);
   const amount = Number(entry.totalAmount);
@@ -262,6 +265,12 @@ export function planEntry(entry, { serverId, contractorId, rate, labourerIds }) 
   // Fixed work: the amount is the "rate" for the server's rate × quantity check.
   const rateSnapshot = unit === 'Fixed amount' ? amount : Number(entry.rate);
   if (!Number.isFinite(rateSnapshot) || rateSnapshot < 0) throw new Error('Invalid rate.');
+
+  // For historical rollup entries, ensure notes carry explicit rollup indicator for server triggers
+  let entryNotes = entry.notes || null;
+  if (isRollup && (!entryNotes || (!entryNotes.includes('माह') && !entryNotes.includes('कार्य दिवस') && !entryNotes.includes('rollup')))) {
+    entryNotes = entryNotes ? `${entryNotes} [rollup: ${entry.workingDays || 26} कार्य दिवस]` : `[rollup: ${entry.workingDays || 26} कार्य दिवस]`;
+  }
 
   const entryRow = {
     id: serverId,
@@ -278,7 +287,7 @@ export function planEntry(entry, { serverId, contractorId, rate, labourerIds }) 
     total_bags: Math.round(Number(entry.totalBags) || 0),
     total_batches: Math.round(Number(entry.totalBatches) || 0),
     calculated_labour_amount: amount,
-    notes: entry.notes || null,
+    notes: entryNotes,
     // Phone times (IST shown, stored as UTC instants). The server keeps the first recorded_at.
     recorded_at: normalizeTs(entry.createdAt),
     work_completed_at: normalizeTs(entry.workCompletedAt),
@@ -500,6 +509,12 @@ export async function syncAll({ adapter, store, entries: entriesSource, labourer
     const hash = contentHash(e);
     if (s.hash === hash) { result.unchanged += 1; continue; }
     try {
+      // LH-SYNC-VALIDATION-FIX-06: Accounting integrity validation before upload
+      const validation = validateWorkEntryAccounting(e);
+      if (!validation.isValid) {
+        throw new Error(validation.error);
+      }
+
       const unit = serverUnitFor(e.unit);
       const key = `${e.categoryId}|${unit}`;
       if (!rateCache.has(key)) {

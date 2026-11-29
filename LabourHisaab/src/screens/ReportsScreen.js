@@ -82,10 +82,12 @@ export default function ReportsScreen({ navigation }) {
     getPaymentLedger,
     getServiceExpenseReport,
     getMonthlySettlement,
+    getPeriodSettlement,
     confirmSettlementStatus,
     closeMonthAndCarryForward,
     recordSettlementCorrection,
     getSettlementCorrections,
+    addPayment,
     workEntries,
     payments,
     serviceExpenses,
@@ -108,6 +110,9 @@ export default function ReportsScreen({ navigation }) {
   const [showCloseModal, setShowCloseModal] = useState(false);
   const [showCorrectionModal, setShowCorrectionModal] = useState(false);
   const [showStatusModal, setShowStatusModal] = useState(false);
+  const [showQuickSettleModal, setShowQuickSettleModal] = useState(false);
+  const [quickSettleAmount, setQuickSettleAmount] = useState('');
+  const [quickSettleLabourer, setQuickSettleLabourer] = useState(null);
 
   // Correction Form
   const [correctionLabourerId, setCorrectionLabourerId] = useState('');
@@ -138,13 +143,39 @@ export default function ReportsScreen({ navigation }) {
   // Week selection state
   const [selectedWeekType, setSelectedWeekType] = useState('current');
 
-  // Fetch / Compute Settlement Data whenever month, target, records or refresh key changes
+  // Fetch / Compute Settlement Data whenever period, month, date, target, records or refresh key changes
   useEffect(() => {
     let isMounted = true;
     (async () => {
       try {
-        const res = await getMonthlySettlement(selectedMonth, settlementLabourerId);
-        const logs = await getSettlementCorrections(selectedMonth);
+        let res;
+        if (periodType === 'daily') {
+          if (typeof getPeriodSettlement === 'function') {
+            res = await getPeriodSettlement('daily', {
+              date: selectedDate,
+              targetLabourerId: settlementLabourerId,
+            });
+          } else {
+            res = await getMonthlySettlement(selectedMonth, settlementLabourerId);
+          }
+        } else if (periodType === 'weekly') {
+          if (typeof getPeriodSettlement === 'function') {
+            res = await getPeriodSettlement('weekly', {
+              startDate: reportData.startDate,
+              endDate: reportData.endDate,
+              targetLabourerId: settlementLabourerId,
+            });
+          } else {
+            res = await getMonthlySettlement(selectedMonth, settlementLabourerId);
+          }
+        } else {
+          res = await getMonthlySettlement(selectedMonth, settlementLabourerId);
+        }
+
+        const logs = typeof getSettlementCorrections === 'function'
+          ? await getSettlementCorrections(selectedMonth)
+          : [];
+
         if (isMounted) {
           setSettlementData(res);
           setSettlementAuditLogs(logs || []);
@@ -157,7 +188,12 @@ export default function ReportsScreen({ navigation }) {
       isMounted = false;
     };
   }, [
+    periodType,
     selectedMonth,
+    selectedDate,
+    selectedWeekType,
+    reportData?.startDate,
+    reportData?.endDate,
     settlementLabourerId,
     workEntries,
     payments,
@@ -177,22 +213,27 @@ export default function ReportsScreen({ navigation }) {
       return {
         ...daily,
         periodLabel: `आज (${selectedDate})`,
-        totalLabourers: daily.individualSummaries?.filter(l => l.totalLabourEarned > 0 || l.totalAmountPaid > 0).length || daily.individualSummaries?.length || 6,
-        totalWorkingDays: daily.workingDays || 1,
+        totalLabourers: (daily.individualSummaries || []).length,
+        labourersWorked: daily.labourersWorked ?? (daily.individualSummaries || []).filter(l => (l.totalLabourEarned || 0) > 0).length,
+        totalWorkingDays: daily.workingDays ?? 0,
       };
     } else if (periodType === 'weekly') {
       const refDate = selectedDate || '2026-11-03';
-      const ref = new Date(refDate);
+      const [y, m, d] = refDate.split('-').map(Number);
+      const ref = new Date(y, m - 1, d);
       const day = ref.getDay();
       const diffToMonday = day === 0 ? -6 : 1 - day;
-      const monday = new Date(ref);
-      monday.setDate(ref.getDate() + diffToMonday + (selectedWeekType === 'previous' ? -7 : 0));
-      const sunday = new Date(monday);
-      sunday.setDate(monday.getDate() + 6);
-      const startStr = monday.toISOString().split('T')[0];
-      const endStr = sunday.toISOString().split('T')[0];
+      const monday = new Date(y, m - 1, d + diffToMonday + (selectedWeekType === 'previous' ? -7 : 0));
+      const sunday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 6);
+      const fmt = dt => `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+      const startStr = fmt(monday);
+      const endStr = fmt(sunday);
 
-      const weekly = getPeriodReport('weekly', endStr);
+      const weekly = getWeeklyReport({
+        startDate: startStr,
+        endDate: endStr,
+        referenceDate: endStr,
+      });
       return {
         ...weekly,
         periodLabel: selectedWeekType === 'previous'
@@ -200,16 +241,19 @@ export default function ReportsScreen({ navigation }) {
           : `इस सप्ताह (${startStr} से ${endStr})`,
         startDate: startStr,
         endDate: endStr,
-        totalLabourers: weekly.individualSummaries?.length || 6,
-        totalWorkingDays: weekly.workingDays || 6,
+        totalLabourers: (weekly.individualSummaries || []).length,
+        labourersWorked: weekly.labourersWorked ?? (weekly.individualSummaries || []).filter(l => (l.totalLabourEarned || 0) > 0).length,
+        totalWorkingDays: weekly.workingDays ?? 0,
       };
     } else {
-      // Monthly (Screen 4 reference snapshot: October 2026, 6 labourers, ₹1,68,240 earned, ₹18,600 expenses)
+      // Monthly
       const monthly = getMonthlySummary(selectedMonth, null, sortBy, sortDirection);
       return {
         ...monthly,
         periodLabel: currentMonthLabel,
-        totalLabourers: monthly.individualSummaries?.length || 6,
+        totalLabourers: (monthly.individualSummaries || []).length,
+        labourersWorked: monthly.labourersWorked ?? (monthly.individualSummaries || []).filter(l => (l.totalLabourEarned || 0) > 0).length,
+        totalWorkingDays: monthly.totalWorkingDays ?? 0,
       };
     }
   }, [
@@ -221,6 +265,7 @@ export default function ReportsScreen({ navigation }) {
     sortDirection,
     getMonthlySummary,
     getPeriodReport,
+    getWeeklyReport,
     currentMonthLabel,
   ]);
 
@@ -230,9 +275,11 @@ export default function ReportsScreen({ navigation }) {
     if (periodType === 'daily') {
       filtered = payments.filter(p => p.date === selectedDate);
     } else if (periodType === 'weekly') {
-      const start = reportData.startDate || '2026-10-26';
-      const end = reportData.endDate || '2026-11-01';
-      filtered = payments.filter(p => p.date >= start && p.date <= end);
+      const start = reportData.startDate;
+      const end = reportData.endDate;
+      filtered = start && end
+        ? payments.filter(p => p.date >= start && p.date <= end)
+        : payments;
     } else {
       filtered = payments.filter(p => (p.date || '').startsWith(selectedMonth));
     }
@@ -251,9 +298,11 @@ export default function ReportsScreen({ navigation }) {
     if (periodType === 'daily') {
       filtered = serviceExpenses.filter(e => e.date === selectedDate);
     } else if (periodType === 'weekly') {
-      const start = reportData.startDate || '2026-10-26';
-      const end = reportData.endDate || '2026-11-01';
-      filtered = serviceExpenses.filter(e => e.date >= start && e.date <= end);
+      const start = reportData.startDate;
+      const end = reportData.endDate;
+      filtered = start && end
+        ? serviceExpenses.filter(e => e.date >= start && e.date <= end)
+        : serviceExpenses;
     } else {
       filtered = serviceExpenses.filter(e => (e.date || '').startsWith(selectedMonth));
     }
@@ -304,8 +353,11 @@ export default function ReportsScreen({ navigation }) {
   // WhatsApp Share Trigger
   const handleShareWhatsApp = () => {
     if (subView === 'settlement') {
-      if (settlementLabourerId && settlementData?.items?.[0]) {
-        const item = settlementData.items[0];
+      const item = settlementLabourerId
+        ? ((settlementData?.items || []).find(i => i.labourerId === settlementLabourerId) || settlementData?.items?.[0])
+        : null;
+
+      if (item) {
         const text = buildWhatsAppSettlementStatementText({
           ...item,
           contractorName,
@@ -321,7 +373,7 @@ export default function ReportsScreen({ navigation }) {
           contractorName,
         });
         setSelectedLabourerForShare({
-          labourerName: `सभी ${settlementData.totalLabourers || 6} मजदूर (मासिक सेटलमेंट समरी)`,
+          labourerName: `सभी ${settlementData.totalLabourers || (settlementData.items || []).length || 6} मजदूर (सेटलमेंट समरी)`,
           customMessageText: text,
         });
       }
@@ -344,11 +396,15 @@ export default function ReportsScreen({ navigation }) {
   // PDF Preview Trigger
   const handleOpenPdf = () => {
     if (subView === 'settlement') {
-      if (settlementLabourerId && settlementData?.items?.[0]) {
+      const item = settlementLabourerId
+        ? ((settlementData?.items || []).find(i => i.labourerId === settlementLabourerId) || settlementData?.items?.[0])
+        : null;
+
+      if (item) {
         setPdfDocType('settlement_item');
         setPdfData({
-          ...settlementData.items[0],
-          contractorExpenses: settlementData.contractorExpenses,
+          ...item,
+          contractorExpenses: settlementData?.contractorExpenses || 0,
         });
       } else if (settlementData) {
         setPdfDocType('settlement_summary');
@@ -423,6 +479,76 @@ export default function ReportsScreen({ navigation }) {
       Alert.alert('स्थिति अपडेट ✅', `माह की स्थिति "${newStatusChoice}" कर दी गई है।`);
     } catch (err) {
       Alert.alert('त्रुटि', err.message || 'स्थिति अपडेट नहीं हो सकी।');
+    }
+  };
+
+  // Full Settlement Payment Handler
+  const handleFullSettlement = (item) => {
+    if (!item || item.payableAmount <= 0) return;
+    const payDate = periodType === 'daily' ? selectedDate : (new Date().toISOString().split('T')[0]);
+    Alert.alert(
+      'पूर्ण सेटलमेंट भुगतान',
+      `${item.labourerName} को शुद्ध बकाया राशि ₹${item.payableAmount.toLocaleString('en-IN')} का भुगतान दर्ज करें?`,
+      [
+        { text: 'रद्द करें', style: 'cancel' },
+        {
+          text: 'हाँ, भुगतान दर्ज करें',
+          onPress: async () => {
+            try {
+              if (typeof addPayment === 'function') {
+                addPayment({
+                  date: payDate,
+                  labourerId: item.labourerId,
+                  amount: Number(item.payableAmount),
+                  paymentMethod: 'Cash',
+                  notes: `पूर्ण सेटलमेंट (${periodType === 'daily' ? selectedDate : periodType === 'weekly' ? 'साप्ताहिक' : selectedMonth})`,
+                });
+                setSettlementRefreshKey(k => k + 1);
+                Alert.alert('सफल ✅', `${item.labourerName} का पूर्ण सेटलमेंट भुगतान दर्ज कर दिया गया है।`);
+              }
+            } catch (err) {
+              Alert.alert('त्रुटि', err.message || 'भुगतान दर्ज नहीं हो सका।');
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  // Open Partial Settlement Modal
+  const handleOpenPartialSettle = (item) => {
+    if (!item) return;
+    setQuickSettleLabourer(item);
+    setQuickSettleAmount(item.payableAmount > 0 ? String(item.payableAmount) : '');
+    setShowQuickSettleModal(true);
+  };
+
+  // Confirm Partial Settlement Payment
+  const handleConfirmQuickSettle = async () => {
+    if (!quickSettleLabourer) return;
+    const amt = Number(quickSettleAmount);
+    if (!amt || amt <= 0 || isNaN(amt)) {
+      Alert.alert('अमान्य राशि', 'कृपया शून्य से अधिक मान्य संख्यात्मक राशि दर्ज करें।');
+      return;
+    }
+    const payDate = periodType === 'daily' ? selectedDate : (new Date().toISOString().split('T')[0]);
+    try {
+      if (typeof addPayment === 'function') {
+        addPayment({
+          date: payDate,
+          labourerId: quickSettleLabourer.labourerId,
+          amount: amt,
+          paymentMethod: 'Cash',
+          notes: `सेटलमेंट भुगतान (${periodType === 'daily' ? selectedDate : periodType === 'weekly' ? 'साप्ताहिक' : selectedMonth})`,
+        });
+        setShowQuickSettleModal(false);
+        setQuickSettleAmount('');
+        setQuickSettleLabourer(null);
+        setSettlementRefreshKey(k => k + 1);
+        Alert.alert('सफल ✅', `${quickSettleLabourer.labourerName} का सेटलमेंट भुगतान ₹${amt.toLocaleString('en-IN')} दर्ज कर दिया गया है।`);
+      }
+    } catch (err) {
+      Alert.alert('त्रुटि', err.message || 'भुगतान दर्ज नहीं हो सका।');
     }
   };
 
@@ -538,7 +664,6 @@ export default function ReportsScreen({ navigation }) {
           style={[styles.subViewTab, subView === 'settlement' && styles.subViewTabActive]}
           onPress={() => {
             setSubView('settlement');
-            setPeriodType('monthly');
           }}
         >
           <Text style={[styles.subViewTabText, subView === 'settlement' && styles.subViewTabTextActive]}>
@@ -602,7 +727,7 @@ export default function ReportsScreen({ navigation }) {
               </View>
               <Text style={styles.kpiBoxLabel}>कुल मजदूर</Text>
             </View>
-            <Text style={styles.kpiBoxValue}>{reportData.individualSummaries?.length || 6}</Text>
+            <Text style={styles.kpiBoxValue}>{reportData.totalLabourers ?? reportData.individualSummaries?.length ?? 0}</Text>
           </View>
 
           {/* Card 2: कुल कार्य दिवस */}
@@ -613,7 +738,7 @@ export default function ReportsScreen({ navigation }) {
               </View>
               <Text style={styles.kpiBoxLabel}>कुल कार्य दिवस</Text>
             </View>
-            <Text style={styles.kpiBoxValue}>{reportData.totalWorkingDays || 26}</Text>
+            <Text style={styles.kpiBoxValue}>{reportData.totalWorkingDays ?? 0}</Text>
           </View>
 
           {/* Card 3: कुल मजदूरी */}
@@ -880,10 +1005,20 @@ export default function ReportsScreen({ navigation }) {
             <View style={styles.settlementStatusBanner}>
               <View style={styles.settlementStatusHeader}>
                 <View>
-                  <Text style={styles.settlementStatusMonth}>{currentMonthLabel}</Text>
+                  <Text style={styles.settlementStatusMonth}>
+                    {periodType === 'daily'
+                      ? `दैनिक (${selectedDate})`
+                      : periodType === 'weekly'
+                      ? (reportData?.periodLabel || 'साप्ताहिक')
+                      : currentMonthLabel}
+                  </Text>
                   <Text style={styles.settlementStatusSub}>
                     {settlementData?.status === 'Closed'
                       ? '🔒 यह माह क्लोज्ड एवं फ्रीज्ड है (Closing Balances Carried Forward)'
+                      : periodType === 'daily'
+                      ? 'दैनिक खाता समीक्षा एवं सेटलमेंट'
+                      : periodType === 'weekly'
+                      ? 'साप्ताहिक खाता समीक्षा एवं सेटलमेंट'
                       : 'मासिक खाता समीक्षा एवं सेटलमेंट'}
                   </Text>
                 </View>
@@ -916,7 +1051,7 @@ export default function ReportsScreen({ navigation }) {
 
               {/* Status Action Buttons */}
               <View style={styles.settlementActionRow}>
-                {settlementData?.status !== 'Closed' && (
+                {periodType === 'monthly' && settlementData?.status !== 'Closed' && (
                   <TouchableOpacity
                     style={styles.settleBtnClose}
                     onPress={() => setShowCloseModal(true)}
@@ -968,11 +1103,11 @@ export default function ReportsScreen({ navigation }) {
                       settlementLabourerId === null && styles.labourerPillTextActive,
                     ]}
                   >
-                    सभी मजदूर ({settlementData?.totalLabourers || 6})
+                    सभी मजदूर ({settlementData?.totalLabourers || (labourers || []).length || 6})
                   </Text>
                 </TouchableOpacity>
 
-                {labourers.map((lab) => (
+                {(labourers || []).map((lab) => (
                   <TouchableOpacity
                     key={lab.id}
                     style={[
@@ -995,16 +1130,17 @@ export default function ReportsScreen({ navigation }) {
             </View>
 
             {/* A. SINGLE LABOURER SETTLEMENT CARD */}
-            {settlementLabourerId && settlementData?.items?.[0] ? (
+            {settlementLabourerId && (settlementData?.items || []).length > 0 ? (
               <View style={styles.singleSettlementCard}>
                 {(() => {
-                  const item = settlementData.items[0];
-                  const isNeg = item.closingBalance < 0;
-                  const isZero = item.closingBalance === 0;
+                  const item = (settlementData.items || []).find(i => i.labourerId === settlementLabourerId) || settlementData.items[0];
+                  if (!item) return null;
+                  const isNeg = (item.closingBalance || 0) < 0;
+                  const isZero = (item.closingBalance || 0) === 0;
                   const balanceColor = isNeg ? '#DC2626' : isZero ? '#1E293B' : '#15803D';
                   const balanceText = isNeg
-                    ? `- ₹ ${Math.abs(item.closingBalance).toLocaleString('en-IN')}`
-                    : `₹ ${item.closingBalance.toLocaleString('en-IN')}`;
+                    ? `- ₹ ${Math.abs(item.closingBalance || 0).toLocaleString('en-IN')}`
+                    : `₹ ${(item.closingBalance || 0).toLocaleString('en-IN')}`;
 
                   return (
                     <>
@@ -1017,7 +1153,7 @@ export default function ReportsScreen({ navigation }) {
                         <View style={{ flex: 1 }}>
                           <Text style={styles.singleLabourerName}>{item.labourerName}</Text>
                           <Text style={styles.singleLabourerMeta}>
-                            ID: {item.labourerId} • कार्यरत दिन: {item.workingDays} दिन
+                            ID: {item.labourerId} • कार्यरत दिन: {item.workingDays || 0} दिन
                           </Text>
                         </View>
                         <View
@@ -1032,7 +1168,7 @@ export default function ReportsScreen({ navigation }) {
                               : styles.badgeOpen,
                           ]}
                         >
-                          <Text style={styles.itemStatusPillText}>{item.status}</Text>
+                          <Text style={styles.itemStatusPillText}>{item.status || 'Open'}</Text>
                         </View>
                       </View>
 
@@ -1048,14 +1184,14 @@ export default function ReportsScreen({ navigation }) {
                         </View>
 
                         <View style={styles.formulaRow}>
-                          <Text style={styles.formulaLabel}>💰 (+) चालू माह कमाई (Earnings):</Text>
+                          <Text style={styles.formulaLabel}>💰 (+) चालू कमाई (Earnings):</Text>
                           <Text style={[styles.formulaVal, { color: '#15803D' }]}>
                             + ₹ {(item.currentEarnings || 0).toLocaleString('en-IN')}
                           </Text>
                         </View>
 
                         <View style={styles.formulaRow}>
-                          <Text style={styles.formulaLabel}>💵 (-) चालू माह भुगतान (Paid):</Text>
+                          <Text style={styles.formulaLabel}>💵 (-) चालू भुगतान (Paid):</Text>
                           <Text style={[styles.formulaVal, { color: '#DC2626' }]}>
                             - ₹ {(item.paymentsMade || 0).toLocaleString('en-IN')}
                           </Text>
@@ -1103,12 +1239,37 @@ export default function ReportsScreen({ navigation }) {
                         </Text>
                         <Text style={styles.distinctionDesc}>
                           {isNeg
-                            ? `मजदूर ने कमाई से ₹${Math.abs(item.closingBalance).toLocaleString('en-IN')} अधिक भुगतान/खर्च लिया है। यह अगले माह में नामे होगा।`
+                            ? `मजदूर ने कमाई से ₹${Math.abs(item.closingBalance || 0).toLocaleString('en-IN')} अधिक भुगतान/खर्च लिया है।`
                             : isZero
-                            ? 'इस माह का सम्पूर्ण हिसाब शून्य/चुकता हो चुका है।'
-                            : `मजदूर को ठेकेदार द्वारा ₹${item.closingBalance.toLocaleString('en-IN')} का शुद्ध भुगतान देय शेष है।`}
+                            ? 'इस अवधि का सम्पूर्ण हिसाब शून्य/चुकता हो चुका है।'
+                            : `मजदूर को ठेकेदार द्वारा ₹${(item.closingBalance || 0).toLocaleString('en-IN')} का शुद्ध भुगतान देय शेष है।`}
                         </Text>
                       </View>
+
+                      {/* Settlement Payment Action Buttons */}
+                      {item.payableAmount > 0 && settlementData?.status !== 'Closed' && (
+                        <View style={styles.settleActionRowSingle}>
+                          <TouchableOpacity
+                            style={styles.settleFullBtn}
+                            onPress={() => handleFullSettlement(item)}
+                            activeOpacity={0.8}
+                          >
+                            <CheckCircle2 size={15} color="#FFFFFF" />
+                            <Text style={styles.settleFullBtnText}>
+                              पूर्ण चुकता करें (₹{item.payableAmount.toLocaleString('en-IN')})
+                            </Text>
+                          </TouchableOpacity>
+
+                          <TouchableOpacity
+                            style={styles.settlePartialBtn}
+                            onPress={() => handleOpenPartialSettle(item)}
+                            activeOpacity={0.8}
+                          >
+                            <Wallet size={15} color="#1E293B" />
+                            <Text style={styles.settlePartialBtnText}>आंशिक भुगतान</Text>
+                          </TouchableOpacity>
+                        </View>
+                      )}
                     </>
                   );
                 })()}
@@ -1250,14 +1411,21 @@ export default function ReportsScreen({ navigation }) {
                 <View style={styles.settlementPolicyCard}>
                   <Info size={16} color="#2563EB" />
                   <Text style={styles.settlementPolicyText}>
-                    <strong>सेटलमेंट नीति:</strong> Closing Balance = Opening Balance + Earnings − Payments − Deductions। माह क्लोज होने पर अंतिम शेष बिना दोबारा गणना के सीधे अगले माह के प्रारंभिक शेष में अग्रेषित होता है।
+                    <Text style={{ fontWeight: 'bold' }}>सेटलमेंट नीति:</Text> Closing Balance = Opening Balance + Earnings − Payments − Deductions। माह क्लोज होने पर अंतिम शेष बिना दोबारा गणना के सीधे अगले माह के प्रारंभिक शेष में अग्रेषित होता है।
                   </Text>
                 </View>
               </View>
             ) : null}
 
+            {/* Empty State when no settlement data available */}
+            {settlementLabourerId === null && (!settlementData || (settlementData.items || []).length === 0) && (
+              <View style={styles.emptyTableCard}>
+                <Text style={styles.emptyText}>इस अवधि में कोई सेटलमेंट रिकॉर्ड उपलब्ध नहीं है।</Text>
+              </View>
+            )}
+
             {/* C. AUDIT TRAIL / CORRECTIONS LOG */}
-            {settlementAuditLogs.length > 0 && (
+            {(settlementAuditLogs || []).length > 0 && (
               <View style={styles.auditTrailCard}>
                 <View style={styles.auditHeaderRow}>
                   <History size={16} color="#475569" />
@@ -1266,7 +1434,7 @@ export default function ReportsScreen({ navigation }) {
                   </Text>
                 </View>
 
-                {settlementAuditLogs.map((log) => (
+                {(settlementAuditLogs || []).map((log) => (
                   <View key={log.id} style={styles.auditItem}>
                     <View style={styles.auditItemHeader}>
                       <Text style={styles.auditLabourer}>
@@ -1283,7 +1451,7 @@ export default function ReportsScreen({ navigation }) {
                       पूर्व मान: ₹{Number(log.previousValue || 0).toLocaleString('en-IN')} ➔ नया मान: ₹{Number(log.newValue || 0).toLocaleString('en-IN')}
                     </Text>
                     <Text style={styles.auditReason}>
-                      📝 <strong>कारण:</strong> {log.reason}
+                      📝 <Text style={{ fontWeight: 'bold' }}>कारण:</Text> {log.reason}
                     </Text>
                     <Text style={styles.auditUser}>
                       प्रमाणीकरण: {log.correctedBy}
@@ -1686,6 +1854,64 @@ export default function ReportsScreen({ navigation }) {
                 onPress={handleSubmitStatusChange}
               >
                 <Text style={styles.modalConfirmBtnText}>अपडेट करें</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+
+      {/* SETTLEMENT MODAL 4: Quick / Partial Settlement Payment */}
+      <Modal
+        visible={showQuickSettleModal}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowQuickSettleModal(false)}
+      >
+        <TouchableOpacity
+          style={styles.modalOverlay}
+          activeOpacity={1}
+          onPress={() => setShowQuickSettleModal(false)}
+        >
+          <View style={styles.formModalCard} onStartShouldSetResponder={() => true}>
+            <View style={styles.formModalHeader}>
+              <Wallet size={20} color="#137A38" />
+              <Text style={styles.formModalTitle}>सेटलमेंट भुगतान दर्ज करें</Text>
+            </View>
+
+            {quickSettleLabourer && (
+              <View style={{ marginBottom: 12, backgroundColor: '#F8FAFC', padding: 10, borderRadius: 8 }}>
+                <Text style={{ fontSize: 13, fontWeight: '800', color: '#0F172A' }}>
+                  मजदूर: {quickSettleLabourer.labourerName}
+                </Text>
+                <Text style={{ fontSize: 12, color: '#15803D', marginTop: 2 }}>
+                  कुल शुद्ध देय बकाया: ₹{(quickSettleLabourer.payableAmount || 0).toLocaleString('en-IN')}
+                </Text>
+              </View>
+            )}
+
+            <Text style={styles.inputLabel}>भुगतान राशि (₹):</Text>
+            <TextInput
+              style={styles.textInput}
+              keyboardType="numeric"
+              placeholder="राशि दर्ज करें..."
+              placeholderTextColor="#94A3B8"
+              value={quickSettleAmount}
+              onChangeText={setQuickSettleAmount}
+            />
+
+            <View style={styles.modalBtnRow}>
+              <TouchableOpacity
+                style={styles.modalCancelBtn}
+                onPress={() => setShowQuickSettleModal(false)}
+              >
+                <Text style={styles.modalCancelBtnText}>रद्द करें</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.modalConfirmBtn}
+                onPress={handleConfirmQuickSettle}
+              >
+                <Text style={styles.modalConfirmBtnText}>भुगतान सुरक्षित करें</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -2746,5 +2972,59 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '800',
     color: '#FFFFFF',
+  },
+  settleActionRowSingle: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 12,
+  },
+  settleFullBtn: {
+    flex: 1.2,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: '#15803D',
+    borderRadius: 8,
+    paddingVertical: 10,
+    paddingHorizontal: 8,
+  },
+  settleFullBtnText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  settlePartialBtn: {
+    flex: 0.9,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    backgroundColor: '#F1F5F9',
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    paddingVertical: 10,
+    paddingHorizontal: 8,
+  },
+  settlePartialBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#1E293B',
+  },
+  emptyTableCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 12,
+    padding: 24,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    marginTop: 10,
+  },
+  emptyText: {
+    fontSize: 13,
+    color: '#64748B',
+    textAlign: 'center',
   },
 });

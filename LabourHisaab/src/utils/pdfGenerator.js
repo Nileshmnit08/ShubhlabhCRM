@@ -417,11 +417,11 @@ export function generateConsolidatedReportHtml(reportData, contractorName = 'श
     <div class="kpi-cards-row">
       <div class="kpi-card">
         <div class="kpi-label">कुल मजदूर</div>
-        <div class="kpi-val">${reportData.individualSummaries?.length || 6}</div>
+        <div class="kpi-val">${reportData.totalLabourers ?? reportData.individualSummaries?.length ?? 0}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">कुल कार्य दिवस</div>
-        <div class="kpi-val">${reportData.totalWorkingDays || 26}</div>
+        <div class="kpi-val">${reportData.totalWorkingDays ?? 0}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">कुल मजदूरी</div>

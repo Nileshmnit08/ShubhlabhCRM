@@ -59,7 +59,7 @@ export default function PdfPreviewModal({
       } else if (isStatement) {
         shareMessage = `📄 *लेबर हिसाब पर्ची — ${contractorName}*\nमजदूर: ${data.labourerName} | अवधि: ${data.yearMonth || 'अक्टूबर 2026'}\nकुल कमाई: ${formatRupees(data.totalLabourEarned || data.totalEarned)}\nभुगतान: ${formatRupees(data.totalAmountPaid || data.totalPaid)}\nकटौती: ${formatRupees(data.totalAllocatedServiceExpenses || data.totalServiceExpense || 0)}\nबकाया शेष: ${formatRupees(data.remainingBalance)}`;
       } else {
-        shareMessage = `📊 *मासिक लेबर समरी — ${contractorName}*\nअवधि: ${data.periodLabel || data.yearMonth || 'अक्टूबर 2026'}\nकुल मजदूर: ${data.individualSummaries?.length || 6} | कार्य दिवस: ${data.totalWorkingDays || 26}\nकुल मजदूरी: ${formatRupees(data.totalLabourEarned)}\nकुल भुगतान: ${formatRupees(data.totalPaymentsMade)}\nकुल सेवा खर्च: ${formatRupees(Number(data.totalAllocatedServiceExpenses || 0) + Number(data.contractorBorneExpenses || 0))}\nदेय शेष: ${formatRupees(data.remainingPayableBalance)}`;
+        shareMessage = `📊 *मासिक लेबर समरी — ${contractorName}*\nअवधि: ${data.periodLabel || data.yearMonth || 'अक्टूबर 2026'}\nकुल मजदूर: ${data.totalLabourers ?? data.individualSummaries?.length ?? 0} | कार्य दिवस: ${data.totalWorkingDays ?? 0}\nकुल मजदूरी: ${formatRupees(data.totalLabourEarned)}\nकुल भुगतान: ${formatRupees(data.totalPaymentsMade)}\nकुल सेवा खर्च: ${formatRupees(Number(data.totalAllocatedServiceExpenses || 0) + Number(data.contractorBorneExpenses || 0))}\nदेय शेष: ${formatRupees(data.remainingPayableBalance)}`;
       }
 
       await Share.share({
@@ -195,11 +195,11 @@ export default function PdfPreviewModal({
                     </View>
                     <View style={styles.metaCell}>
                       <Text style={styles.metaCellLabel}>कुल कार्यरत मजदूर</Text>
-                      <Text style={styles.metaCellVal}>{data.individualSummaries?.length || 6} मजदूर</Text>
+                      <Text style={styles.metaCellVal}>{data.totalLabourers ?? data.individualSummaries?.length ?? 0} मजदूर</Text>
                     </View>
                     <View style={styles.metaCell}>
                       <Text style={styles.metaCellLabel}>कुल कार्य दिवस</Text>
-                      <Text style={styles.metaCellVal}>{data.totalWorkingDays || 26} दिन</Text>
+                      <Text style={styles.metaCellVal}>{data.totalWorkingDays ?? 0} दिन</Text>
                     </View>
                     <View style={styles.metaCell}>
                       <Text style={styles.metaCellLabel}>कुल प्रसंस्कृत वजन</Text>

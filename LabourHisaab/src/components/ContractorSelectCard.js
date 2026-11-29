@@ -119,7 +119,6 @@ export default function ContractorSelectCard() {
             );
           })}
           {mode === 'members' ? <Text style={styles.note}>सूची में केवल वे ठेकेदार हैं जिनसे यह खाता जुड़ा है।</Text> : null}
-          {syncStatus.lastError ? <Text style={[styles.note, { color: theme.colors.danger }]}>सिंक: {syncStatus.lastError}</Text> : null}
         </>
       )}
     </View>

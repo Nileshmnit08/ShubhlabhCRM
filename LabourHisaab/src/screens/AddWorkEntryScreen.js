@@ -47,6 +47,7 @@ export default function AddWorkEntryScreen({ navigation, route }) {
     cloudUser,
     registers,
     labourers,
+    isLabourerActiveOnDate,
   } = useLabourHisaab();
   // Contractor this entry is saved for: the one selected in Settings (or the only linked one).
   // An edit stays with the entry's own contractor.
@@ -103,10 +104,11 @@ export default function AddWorkEntryScreen({ navigation, route }) {
   const dayStatus = (d) => registers.find(r => String(r.work_date).slice(0, 10) === d)?.status || null;
   const [saveStage, setSaveStage] = useState(null); // null | 'database' (waiting for the server)
 
-  // Participating labourers (multi-select)
+  // Participating labourers (multi-select, respecting day-wise active status)
+  const isLabActive = (id) => typeof isLabourerActiveOnDate === 'function' ? isLabourerActiveOnDate(id, workDate) : true;
   const [selectedLabourerIds, setSelectedLabourerIds] = useState(
     workEntryToEdit?.participatingLabourerIds ||
-    labourers.filter(l => l.isActive).map(l => l.id)
+    labourers.filter(l => (typeof isLabourerActiveOnDate === 'function' ? isLabourerActiveOnDate(l.id, workDate) : l.isActive)).map(l => l.id)
   );
 
   // Notes
@@ -156,7 +158,7 @@ export default function AddWorkEntryScreen({ navigation, route }) {
   };
 
   const handleSelectAllLabourers = () => {
-    const activeIds = labourers.filter(l => l.isActive).map(l => l.id);
+    const activeIds = labourers.filter(l => (typeof isLabourerActiveOnDate === 'function' ? isLabourerActiveOnDate(l.id, workDate) : l.isActive)).map(l => l.id);
     if (selectedLabourerIds.length === activeIds.length) {
       setSelectedLabourerIds([]);
     } else {

@@ -9,6 +9,10 @@ import {
   calculatePeriodReport,
   calculateExpenseDeductionForLabourer,
   getWeekRange,
+  makeDayStatusKey,
+  isLabourerActiveOnDay,
+  distributeDayWorkAllocation,
+  redistributeDailyWorkAllocations,
 } from '../src/utils/calculations.js';
 import {
   buildWhatsAppStatementText,
@@ -1400,11 +1404,10 @@ runTest('Counts by stable id (not name), falls back to allocations, ignores blan
   assert.strictEqual(m.activeLabourersCount, 0);
 });
 
-runTest('Home count uses the daily working count; no fixed 6 fallback; app starts with no sample work', async () => {
+runTest('Home count uses date-wise active labour count; no fixed 6 fallback; app starts with no sample work', async () => {
   const fs = await import('node:fs');
   const home = fs.readFileSync(new URL('../src/screens/HomeScreen.js', import.meta.url), 'utf8');
-  assert.ok(/todayMetrics\.workingLabourersCount/.test(home), 'Home shows the working count');
-  assert.ok(!/activeLabourersCount/.test(home), 'Home no longer shows the roster size');
+  assert.ok(/todayMetrics\.activeLabourersCount/.test(home), 'Home shows the date-wise active labour count');
   assert.ok(!/\|\|\s*6\b/.test(home), 'no || 6 fallback');
   const ctx = fs.readFileSync(new URL('../src/context/LabourHisaabContext.js', import.meta.url), 'utf8');
   assert.ok(/const \[allWorkEntries, setWorkEntries\] = useState\(\[\]\)/.test(ctx), 'no sample work entries at start → count 0');
@@ -2115,6 +2118,297 @@ runTest('Card: error state is distinct from the empty state; empty pre-254 list 
   const all = ['../src/components/ContractorSelectCard.js', '../src/context/LabourHisaabContext.js', '../src/services/CloudSync.js', '../src/services/supabaseSyncAdapter.js']
     .map(p => readFileSync(new URL(p, import.meta.url), 'utf8')).join('\n');
   assert.ok(!/@shubhlabh\.com/i.test(all), 'no operator emails in app logic');
+});
+
+// -----------------------------------------------------------------
+// SUITE LH-ACTIVE-STATUS-CALC-01: Day-Wise Labour Status Recalculation
+// -----------------------------------------------------------------
+console.log('📋 Test Suite LH-ACTIVE-STATUS-CALC-01: Day-Wise Labour Status Recalculation');
+
+runTest('Active to Inactive deactivation excludes labourer from day allocation and redistributes amount equally with exact penny rounding', () => {
+  const d = '2026-11-28';
+  const labourers = [
+    { id: 'L1', name: 'Ramesh', isActive: true },
+    { id: 'L2', name: 'Suresh', isActive: true },
+    { id: 'L3', name: 'Dinesh', isActive: true },
+    { id: 'L4', name: 'Mukesh', isActive: true },
+  ];
+  const initialEntry = {
+    id: 'WE_1',
+    date: d,
+    totalAmount: 1000,
+    participatingLabourerIds: ['L1', 'L2', 'L3', 'L4'],
+  };
+
+  // Mark L4 as inactive for date d
+  const dayStatusMap = {
+    [makeDayStatusKey('ALL', d, 'L4')]: false,
+  };
+
+  const updatedEntries = redistributeDailyWorkAllocations({
+    workEntries: [initialEntry],
+    date: d,
+    dayStatusMap,
+    labourers,
+  });
+
+  const allocs = updatedEntries[0].allocations;
+  assert.strictEqual(allocs.length, 4);
+
+  const l4Alloc = allocs.find(a => a.labourerId === 'L4');
+  assert.strictEqual(l4Alloc.allocatedAmount, 0, 'Inactive labourer receives ₹0');
+
+  const l1Alloc = allocs.find(a => a.labourerId === 'L1');
+  const l2Alloc = allocs.find(a => a.labourerId === 'L2');
+  const l3Alloc = allocs.find(a => a.labourerId === 'L3');
+
+  // ₹1000 divided among 3 active: ₹333.33 + ₹333.33 + ₹333.34
+  assert.strictEqual(l1Alloc.allocatedAmount, 333.33);
+  assert.strictEqual(l2Alloc.allocatedAmount, 333.33);
+  assert.strictEqual(l3Alloc.allocatedAmount, 333.34);
+
+  const totalAllocated = allocs.reduce((s, a) => s + a.allocatedAmount, 0);
+  assert.strictEqual(Math.round(totalAllocated * 100) / 100, 1000, 'Sum of allocations strictly equals ₹1000');
+});
+
+runTest('Reactivating previously inactive labourer restores equal distribution among all active labourers', () => {
+  const d = '2026-11-28';
+  const labourers = [
+    { id: 'L1', name: 'Ramesh', isActive: true },
+    { id: 'L2', name: 'Suresh', isActive: true },
+    { id: 'L3', name: 'Dinesh', isActive: true },
+    { id: 'L4', name: 'Mukesh', isActive: true },
+  ];
+  const initialEntry = {
+    id: 'WE_1',
+    date: d,
+    totalAmount: 1000,
+    participatingLabourerIds: ['L1', 'L2', 'L3', 'L4'],
+  };
+
+  // Reactivate L4 for date d
+  const dayStatusMap = {
+    [makeDayStatusKey('ALL', d, 'L4')]: true,
+  };
+
+  const updatedEntries = redistributeDailyWorkAllocations({
+    workEntries: [initialEntry],
+    date: d,
+    dayStatusMap,
+    labourers,
+  });
+
+  const allocs = updatedEntries[0].allocations;
+  assert.strictEqual(allocs.length, 4);
+  allocs.forEach(a => {
+    assert.strictEqual(a.allocatedAmount, 250, 'Each labourer receives exactly ₹250');
+  });
+
+  const totalAllocated = allocs.reduce((s, a) => s + a.allocatedAmount, 0);
+  assert.strictEqual(totalAllocated, 1000);
+});
+
+runTest('All labourers inactive: no divide-by-zero, all receive ₹0, total daily allocation retained as unallocated', () => {
+  const d = '2026-11-28';
+  const labourers = [
+    { id: 'L1', name: 'Ramesh', isActive: true },
+    { id: 'L2', name: 'Suresh', isActive: true },
+  ];
+  const initialEntry = {
+    id: 'WE_1',
+    date: d,
+    totalAmount: 500,
+    participatingLabourerIds: ['L1', 'L2'],
+  };
+
+  // Deactivate both labourers
+  const dayStatusMap = {
+    [makeDayStatusKey('ALL', d, 'L1')]: false,
+    [makeDayStatusKey('ALL', d, 'L2')]: false,
+  };
+
+  const updatedEntries = redistributeDailyWorkAllocations({
+    workEntries: [initialEntry],
+    date: d,
+    dayStatusMap,
+    labourers,
+  });
+
+  const allocs = updatedEntries[0].allocations;
+  assert.strictEqual(allocs.length, 2);
+  assert.strictEqual(allocs[0].allocatedAmount, 0);
+  assert.strictEqual(allocs[1].allocatedAmount, 0);
+
+  const m = calculateDailyMetrics({
+    date: d,
+    workEntries: updatedEntries,
+    labourers,
+    dayStatusMap,
+  });
+
+  assert.strictEqual(m.activeLabourersCount, 0, 'Zero active labourers');
+  assert.strictEqual(m.inactiveLabourersCount, 2, 'Two inactive labourers');
+  assert.strictEqual(m.workingLabourersCount, 0, 'Zero working labourers count');
+  assert.strictEqual(m.todayLabourEarned, 0, 'Zero payable earned wages');
+  assert.strictEqual(m.unallocatedAmount, 500, 'Original daily total retained as unallocated');
+});
+
+runTest('Date isolation: status changes on Date A do not alter Date B entries or calculations', () => {
+  const dateA = '2026-11-28';
+  const dateB = '2026-11-27';
+  const labourers = [
+    { id: 'L1', name: 'Ramesh', isActive: true },
+    { id: 'L2', name: 'Suresh', isActive: true },
+  ];
+  const entryA = {
+    id: 'WE_A',
+    date: dateA,
+    totalAmount: 600,
+    participatingLabourerIds: ['L1', 'L2'],
+    allocations: [{ labourerId: 'L1', allocatedAmount: 300 }, { labourerId: 'L2', allocatedAmount: 300 }],
+  };
+  const entryB = {
+    id: 'WE_B',
+    date: dateB,
+    totalAmount: 600,
+    participatingLabourerIds: ['L1', 'L2'],
+    allocations: [{ labourerId: 'L1', allocatedAmount: 300 }, { labourerId: 'L2', allocatedAmount: 300 }],
+  };
+
+  // Deactivate L2 only on dateA
+  const dayStatusMap = {
+    [makeDayStatusKey('ALL', dateA, 'L2')]: false,
+  };
+
+  const updatedEntries = redistributeDailyWorkAllocations({
+    workEntries: [entryA, entryB],
+    date: dateA,
+    dayStatusMap,
+    labourers,
+  });
+
+  // Entry A (dateA): redistributed
+  const allocsA = updatedEntries.find(e => e.id === 'WE_A').allocations;
+  assert.strictEqual(allocsA.find(a => a.labourerId === 'L1').allocatedAmount, 600);
+  assert.strictEqual(allocsA.find(a => a.labourerId === 'L2').allocatedAmount, 0);
+
+  // Entry B (dateB): completely untouched
+  const allocsB = updatedEntries.find(e => e.id === 'WE_B').allocations;
+  assert.strictEqual(allocsB.find(a => a.labourerId === 'L1').allocatedAmount, 300);
+  assert.strictEqual(allocsB.find(a => a.labourerId === 'L2').allocatedAmount, 300);
+
+  // Metrics for dateB are independent
+  const metricsB = calculateDailyMetrics({
+    date: dateB,
+    workEntries: updatedEntries,
+    labourers,
+    dayStatusMap,
+  });
+  assert.strictEqual(metricsB.activeLabourersCount, 2);
+  assert.strictEqual(metricsB.workingLabourersCount, 2);
+  assert.strictEqual(metricsB.todayLabourEarned, 600);
+});
+
+runTest('Contractor-wise breakdown correctly computes active/inactive counts and payable amounts', () => {
+  const d = '2026-11-28';
+  const labourers = [
+    { id: 'L1', name: 'L1', contractorId: 'CONT_1', isActive: true },
+    { id: 'L2', name: 'L2', contractorId: 'CONT_1', isActive: true },
+    { id: 'L3', name: 'L3', contractorId: 'CONT_2', isActive: true },
+  ];
+
+  // Deactivate L2 for CONT_1
+  const dayStatusMap = {
+    [makeDayStatusKey('CONT_1', d, 'L2')]: false,
+  };
+
+  const workEntries = [
+    {
+      id: 'WE_1',
+      date: d,
+      contractorId: 'CONT_1',
+      totalAmount: 500,
+      participatingLabourerIds: ['L1', 'L2'],
+      allocations: [{ labourerId: 'L1', allocatedAmount: 500 }, { labourerId: 'L2', allocatedAmount: 0 }],
+    },
+    {
+      id: 'WE_2',
+      date: d,
+      contractorId: 'CONT_2',
+      totalAmount: 300,
+      participatingLabourerIds: ['L3'],
+      allocations: [{ labourerId: 'L3', allocatedAmount: 300 }],
+    },
+  ];
+
+  const m = calculateDailyMetrics({
+    date: d,
+    workEntries,
+    labourers,
+    dayStatusMap,
+  });
+
+  assert.strictEqual(m.contractorTotals.length, 2);
+  const c1 = m.contractorTotals.find(c => c.contractorId === 'CONT_1');
+  const c2 = m.contractorTotals.find(c => c.contractorId === 'CONT_2');
+
+  assert.strictEqual(c1.activeCount, 1, 'CONT_1 active count');
+  assert.strictEqual(c1.inactiveCount, 1, 'CONT_1 inactive count');
+  assert.strictEqual(c1.workingCount, 1, 'CONT_1 working count');
+  assert.strictEqual(c1.earnedAmount, 500, 'CONT_1 earned amount');
+
+  assert.strictEqual(c2.activeCount, 1, 'CONT_2 active count');
+  assert.strictEqual(c2.inactiveCount, 0, 'CONT_2 inactive count');
+  assert.strictEqual(c2.workingCount, 1, 'CONT_2 working count');
+  assert.strictEqual(c2.earnedAmount, 300, 'CONT_2 earned amount');
+});
+
+runTest('Home metrics reflect dynamic status changes immediately without restart', () => {
+  const d = '2026-11-28';
+  const labourers = [
+    { id: 'L1', name: 'Ramesh', isActive: true },
+    { id: 'L2', name: 'Suresh', isActive: true },
+    { id: 'L3', name: 'Dinesh', isActive: true },
+  ];
+  let workEntries = [
+    {
+      id: 'WE_1',
+      date: d,
+      totalAmount: 900,
+      participatingLabourerIds: ['L1', 'L2', 'L3'],
+      allocations: [
+        { labourerId: 'L1', allocatedAmount: 300 },
+        { labourerId: 'L2', allocatedAmount: 300 },
+        { labourerId: 'L3', allocatedAmount: 300 },
+      ],
+    },
+  ];
+
+  // State 1: All active
+  let m1 = calculateDailyMetrics({ date: d, workEntries, labourers });
+  assert.strictEqual(m1.activeLabourersCount, 3);
+  assert.strictEqual(m1.workingLabourersCount, 3);
+  assert.strictEqual(m1.todayLabourEarned, 900);
+
+  // State 2: User deactivates L3
+  let dayStatusMap = { [makeDayStatusKey('ALL', d, 'L3')]: false };
+  workEntries = redistributeDailyWorkAllocations({ workEntries, date: d, dayStatusMap, labourers });
+  let m2 = calculateDailyMetrics({ date: d, workEntries, labourers, dayStatusMap });
+  assert.strictEqual(m2.activeLabourersCount, 2);
+  assert.strictEqual(m2.workingLabourersCount, 2);
+  assert.strictEqual(m2.todayLabourEarned, 900);
+  assert.strictEqual(workEntries[0].allocations.find(a => a.labourerId === 'L1').allocatedAmount, 450);
+  assert.strictEqual(workEntries[0].allocations.find(a => a.labourerId === 'L2').allocatedAmount, 450);
+  assert.strictEqual(workEntries[0].allocations.find(a => a.labourerId === 'L3').allocatedAmount, 0);
+
+  // State 3: User reactivates L3
+  dayStatusMap = { [makeDayStatusKey('ALL', d, 'L3')]: true };
+  workEntries = redistributeDailyWorkAllocations({ workEntries, date: d, dayStatusMap, labourers });
+  let m3 = calculateDailyMetrics({ date: d, workEntries, labourers, dayStatusMap });
+  assert.strictEqual(m3.activeLabourersCount, 3);
+  assert.strictEqual(m3.workingLabourersCount, 3);
+  assert.strictEqual(m3.todayLabourEarned, 900);
+  assert.strictEqual(workEntries[0].allocations.find(a => a.labourerId === 'L3').allocatedAmount, 300);
 });
 
 function todayYmdForTest() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }

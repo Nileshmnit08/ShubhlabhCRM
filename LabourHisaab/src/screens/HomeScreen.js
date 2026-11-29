@@ -11,7 +11,10 @@ import {
   TouchableOpacity,
   Alert,
   Modal,
+  Platform,
+  StatusBar,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   Calendar,
   Users,
@@ -51,6 +54,11 @@ export default function HomeScreen({ navigation }) {
     syncStatus,
     registers,
   } = useLabourHisaab();
+
+  const insets = useSafeAreaInsets();
+  const statusBarHeight = Platform.OS === 'android'
+    ? Math.max(StatusBar.currentHeight || 0, insets.top)
+    : insets.top;
 
   // LH-HOME-TOTAL-DATE-01: the date card opens a calendar; the chosen date drives the
   // entry list, the wage total and every new entry (AddWorkEntry saves with selectedDate).
@@ -105,8 +113,10 @@ export default function HomeScreen({ navigation }) {
 
   return (
     <View style={styles.container}>
+      <StatusBar barStyle="light-content" backgroundColor="#F57C00" translucent={true} />
+
       {/* 1. ORANGE BRAND HEADER */}
-      <View style={styles.header}>
+      <View style={[styles.header, { paddingTop: statusBarHeight + 10 }]}>
         <View style={styles.headerBrandRow}>
           {/* Wheat Stalk in Circular Badge */}
           <View style={styles.wheatBadge}>
@@ -121,8 +131,10 @@ export default function HomeScreen({ navigation }) {
         {/* Settings Gear Icon */}
         <TouchableOpacity
           style={styles.settingsCircle}
-          onPress={() => navigation.navigate('SettingsModal')}
+          onPress={() => navigation.navigate('SettingsTab')}
           activeOpacity={0.8}
+          accessibilityRole="button"
+          accessibilityLabel="सेटिंग्स खोलें"
         >
           <Settings size={22} color="#FFFFFF" />
         </TouchableOpacity>
@@ -140,16 +152,35 @@ export default function HomeScreen({ navigation }) {
           </View>
         ) : null}
 
-        {/* LH-REALTIME-WORK-SAVE-03: never let phone-only entries look like database records. */}
+        {/* LH-HEADER-UI-FIX-05: Dedicated, beautifully separated notification banner */}
         {isCloudConfigured && workEntries.length > 0 && (!cloudUser || syncStatus.pending > 0 || syncStatus.lastError) ? (
-          <TouchableOpacity style={styles.syncWarnBox} onPress={() => navigation.navigate('SettingsTab')} accessibilityLiveRegion="polite">
-            <Text style={styles.syncWarnText}>
-              {!cloudUser
-                ? 'प्रविष्टियाँ केवल इस फ़ोन पर हैं — CRM में भेजने के लिए सेटिंग्स में साइन इन करें।'
-                : syncStatus.pending > 0
-                  ? `${syncStatus.pending} प्रविष्टि डेटाबेस में नहीं गई (Not synced — waiting for connection)${syncStatus.lastError ? `: ${syncStatus.lastError}` : ''}`
-                  : `सिंक त्रुटि: ${syncStatus.lastError}`}
-            </Text>
+          <TouchableOpacity
+            style={styles.syncBannerContainer}
+            onPress={() => navigation.navigate('SettingsTab')}
+            activeOpacity={0.85}
+            accessibilityRole="alert"
+            accessibilityLiveRegion="polite"
+          >
+            <View style={styles.syncBannerIconWrap}>
+              <RotateCw size={15} color="#B54708" />
+            </View>
+            <View style={styles.syncBannerTextCol}>
+              <Text style={styles.syncBannerTitle}>
+                {!cloudUser
+                  ? 'ऑफ़लाइन मोड (केवल इस फ़ोन पर)'
+                  : syncStatus.pending > 0
+                    ? `${syncStatus.pending} प्रविष्टि सिंक होना बाकी`
+                    : 'सिंक्रोनाइज़ेशन सूचना'}
+              </Text>
+              <Text style={styles.syncBannerMessage}>
+                {!cloudUser
+                  ? 'प्रविष्टियाँ केवल इस फ़ोन पर हैं — CRM में भेजने के लिए सेटिंग्स में साइन इन करें।'
+                  : syncStatus.pending > 0
+                    ? `डेटाबेस में नहीं गई (Not synced — waiting for connection)${syncStatus.lastError ? `: ${syncStatus.lastError}` : ''}`
+                    : `सिंक त्रुटि: ${syncStatus.lastError}`}
+              </Text>
+            </View>
+            <ChevronRight size={16} color="#B54708" style={styles.syncBannerChevron} />
           </TouchableOpacity>
         ) : null}
 
@@ -219,9 +250,9 @@ export default function HomeScreen({ navigation }) {
           </View>
         </Modal>
 
-        {/* 3. TWO FOREST GREEN KPI CARDS */}
+        {/* 3. TWO FOREST GREEN KPI CARDS (LH-DAILY-LABOUR-ENGINE-02) */}
         <View style={styles.kpiRow}>
-          {/* Card 1: Total Labourers */}
+          {/* Card 1: Active Labourers for selected date */}
           <TouchableOpacity
             style={styles.kpiCard}
             onPress={() => navigation.navigate('LabourTab')}
@@ -231,13 +262,12 @@ export default function HomeScreen({ navigation }) {
               <Users size={26} color="#FFFFFF" />
             </View>
             <View style={styles.kpiTextCol}>
-              <Text style={styles.kpiLabel}>{isToday ? 'आज कुल मजदूर' : 'इस दिन कुल मजदूर'}</Text>
-              {/* Distinct labourers with work on the selected date (not the registered roster). */}
-              <Text style={styles.kpiValue}>{Number(todayMetrics.workingLabourersCount) || 0}</Text>
+              <Text style={styles.kpiLabel}>{isToday ? 'आज सक्रिय मजदूर' : 'इस दिन सक्रिय मजदूर'}</Text>
+              <Text style={styles.kpiValue}>{Number(todayMetrics.activeLabourersCount) || 0}</Text>
             </View>
           </TouchableOpacity>
 
-          {/* Card 2: Today's Labour Earned */}
+          {/* Card 2: Today's Labour Earned & Equal Allocation */}
           <TouchableOpacity
             style={styles.kpiCard}
             onPress={() => navigation.navigate('ReportsTab')}
@@ -248,13 +278,26 @@ export default function HomeScreen({ navigation }) {
             </View>
             <View style={styles.kpiTextCol}>
               <Text style={styles.kpiLabel}>{isToday ? 'आज की कुल मजदूरी' : 'इस दिन की कुल मजदूरी'}</Text>
-              {/* Sum of the selected date's saved entry amounts only; ₹0 stays ₹0 (no sample fallback). */}
               <Text style={styles.kpiValue}>
                 ₹ {(Number(todayMetrics.todayLabourEarned) || 0).toLocaleString('en-IN')}
               </Text>
+              {Number(todayMetrics.perLabourerAllocation) > 0 ? (
+                <Text style={styles.kpiSubValue}>
+                  प्रति मजदूर: ₹ {(Number(todayMetrics.perLabourerAllocation) || 0).toLocaleString('en-IN')}
+                </Text>
+              ) : null}
             </View>
           </TouchableOpacity>
         </View>
+
+        {/* Unallocated Warning Banner if all labourers inactive */}
+        {Number(todayMetrics.unallocatedAmount) > 0 && (
+          <View style={styles.unallocatedBanner}>
+            <Text style={styles.unallocatedBannerText}>
+              ⚠️ सभी मजदूर निष्क्रिय हैं — ₹ {(Number(todayMetrics.unallocatedAmount) || 0).toLocaleString('en-IN')} असंबद्ध (Unallocated)
+            </Text>
+          </View>
+        )}
 
         {/* 4. SECTION HEADING */}
         <View style={styles.sectionHeaderRow}>
@@ -326,18 +369,21 @@ const styles = StyleSheet.create({
   header: {
     backgroundColor: '#F57C00', // Reference Orange
     paddingHorizontal: 18,
-    paddingTop: 16,
-    paddingBottom: 20,
+    paddingBottom: 16,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    borderBottomLeftRadius: 4,
-    borderBottomRightRadius: 4,
+    elevation: 4,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.12,
+    shadowRadius: 3,
   },
   headerBrandRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
+    flex: 1,
   },
   wheatBadge: {
     width: 44,
@@ -354,22 +400,26 @@ const styles = StyleSheet.create({
   },
   wheatEmoji: {
     fontSize: 22,
+    textAlign: 'center',
+    includeFontPadding: false,
   },
   headerTitleCol: {
     flexDirection: 'column',
+    justifyContent: 'center',
   },
   headerTitleTop: {
     fontSize: 18,
     fontWeight: '900',
     color: '#FFFFFF',
     letterSpacing: 0.3,
+    lineHeight: 22,
   },
   headerTitleBottom: {
     fontSize: 18,
     fontWeight: '900',
     color: '#FFFFFF',
     letterSpacing: 0.3,
-    marginTop: -2,
+    lineHeight: 22,
   },
   settingsCircle: {
     width: 40,
@@ -386,7 +436,7 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     paddingHorizontal: 16,
-    paddingTop: 14,
+    paddingTop: 12,
     paddingBottom: 30,
   },
   dateCard: {
@@ -437,6 +487,51 @@ const styles = StyleSheet.create({
     marginBottom: 12,
   },
   storageErrorText: { fontSize: 13, fontWeight: '700', color: '#B42318' },
+  syncBannerContainer: {
+    backgroundColor: '#FFFBEB',
+    borderColor: '#FDE68A',
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    marginBottom: 14,
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.04,
+    shadowRadius: 2,
+    elevation: 1,
+  },
+  syncBannerIconWrap: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: '#FEF3C7',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 1,
+  },
+  syncBannerTextCol: {
+    flex: 1,
+  },
+  syncBannerTitle: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#92400E',
+    marginBottom: 2,
+  },
+  syncBannerMessage: {
+    fontSize: 11,
+    lineHeight: 16,
+    fontWeight: '600',
+    color: '#B54708',
+  },
+  syncBannerChevron: {
+    alignSelf: 'center',
+    marginLeft: 2,
+  },
   syncWarnBox: { backgroundColor: '#FFFAEB', borderColor: '#FEDF89', borderWidth: 1, borderRadius: 12, padding: 10, marginBottom: 12 },
   syncWarnText: { fontSize: 12, fontWeight: '700', color: '#B54708' },
   backToToday: {
@@ -520,6 +615,26 @@ const styles = StyleSheet.create({
     fontWeight: '900',
     color: '#FFFFFF',
     marginTop: 2,
+  },
+  kpiSubValue: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: 'rgba(255,255,255,0.95)',
+    marginTop: 2,
+  },
+  unallocatedBanner: {
+    backgroundColor: '#FEF3C7',
+    borderColor: '#F59E0B',
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 10,
+    marginBottom: 14,
+  },
+  unallocatedBannerText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#92400E',
+    textAlign: 'center',
   },
   sectionHeaderRow: {
     marginBottom: 12,

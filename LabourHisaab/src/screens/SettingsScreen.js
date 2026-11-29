@@ -262,15 +262,23 @@ export default function SettingsScreen({ navigation }) {
             <>
               <Text style={styles.contractorNote}>साइन इन: {cloudUser.email}{syncStatus.role ? ` (${syncStatus.role})` : ''}</Text>
               <Text style={styles.contractorNote}>
-                {syncStatus.running ? 'सिंक चल रहा है...'
-                  : syncStatus.pending > 0 ? `भेजना बाकी: ${syncStatus.pending} प्रविष्टि`
-                  : 'सभी प्रविष्टियां CRM में भेजी जा चुकी हैं।'}
+                स्थिति:{' '}
+                {syncStatus.running
+                  ? 'सिंक चल रहा है... (Syncing)'
+                  : syncStatus.lastError
+                    ? 'सिंक विफल (Failed)'
+                    : syncStatus.pending > 0
+                      ? `भेजना बाकी: ${syncStatus.pending} प्रविष्टि (Pending)`
+                      : 'सभी प्रविष्टियां CRM में भेजी जा चुकी हैं (Synced)'}
               </Text>
               {syncStatus.lastSyncAt ? (
                 <Text style={styles.contractorNote}>अंतिम सिंक: {new Date(syncStatus.lastSyncAt).toLocaleString('en-IN')}</Text>
               ) : null}
               {syncStatus.lastError ? (
-                <Text style={[styles.contractorNote, { color: theme.colors.danger }]}>त्रुटि: {syncStatus.lastError}</Text>
+                <View style={styles.syncErrorCard}>
+                  <Text style={styles.syncErrorTitle}>सिंक समस्या विवरण:</Text>
+                  <Text style={styles.syncErrorMessage}>{syncStatus.lastError}</Text>
+                </View>
               ) : null}
               <View style={styles.contractorInputRow}>
                 <TouchableOpacity style={[styles.saveNameBtn, styles.cloudBtn, (cloudBusy || syncStatus.running) && { opacity: 0.6 }]} onPress={handleSyncNow} disabled={cloudBusy || syncStatus.running}>
@@ -820,6 +828,26 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     color: '#1E293B',
+  },
+  syncErrorCard: {
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    borderRadius: 8,
+    padding: 10,
+    marginTop: 8,
+    marginBottom: 4,
+  },
+  syncErrorTitle: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#DC2626',
+    marginBottom: 4,
+  },
+  syncErrorMessage: {
+    fontSize: 11,
+    color: '#991B1B',
+    lineHeight: 16,
   },
 });
 

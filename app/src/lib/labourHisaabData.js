@@ -100,8 +100,10 @@ export function labourerBalances({ lines = [], payments = [], deductions = [], l
   const row = (id) => {
     if (!by.has(id)) {
       const lab = labourersById[id] || {};
-      by.set(id, { id, name: lab.name || '—', localId: lab.local_id || '', active: lab.active_status !== false,
-        days: new Set(), earned: 0, paid: 0, deducted: 0 });
+      by.set(id, {
+        id, name: lab.name || '—', localId: lab.local_id || '', active: lab.active_status !== false,
+        days: new Set(), earned: 0, paid: 0, deducted: 0
+      });
     }
     return by.get(id);
   };
@@ -109,8 +111,10 @@ export function labourerBalances({ lines = [], payments = [], deductions = [], l
   payments.forEach(p => { row(p.labourer_id).paid += num(p.amount); });
   deductions.forEach(d => { row(d.labourer_id).deducted += num(d.allocated_amount); });
   return [...by.values()]
-    .map(r => ({ ...r, days: r.days.size, earned: round2(r.earned), paid: round2(r.paid), deducted: round2(r.deducted),
-      balance: round2(r.earned - r.paid - r.deducted) }))
+    .map(r => ({
+      ...r, days: r.days.size, earned: round2(r.earned), paid: round2(r.paid), deducted: round2(r.deducted),
+      balance: round2(r.earned - r.paid - r.deducted)
+    }))
     .sort((a, b) => b.balance - a.balance || a.name.localeCompare(b.name));
 }
 
@@ -711,8 +715,8 @@ export function isLabourerActiveOnDay(dayStatusMap = {}, contractorId, workDate,
  * Validates whether toggling a labourer's status on a day is permissible.
  * Enforces rule: at least one active labourer must remain.
  */
-export function canToggleLabourerStatus(dayLabourers = [], targetLabourerId, nextStatus) {
-  if (nextStatus === true) {
+export function canToggleLabourerStatus(dayLabourers = [], targetLabourerId, nextStatus, { allowAllInactive = false } = {}) {
+  if (nextStatus === true || allowAllInactive) {
     return { allowed: true };
   }
   const activeCount = dayLabourers.filter(l => l.isActive !== false).length;
@@ -797,9 +801,15 @@ export function redistributeDailyLabour({
       }
     });
 
-    // Guard: at least one active labourer must remain
+    // Safe handling: if all labourers are inactive, allocate ₹0 with no divide-by-zero
     if (activeLines.length === 0) {
-      throw new Error(`At least one active labourer must remain on ${targetDate}.`);
+      entryLines.forEach(line => {
+        updatedDayLines.push({
+          ...line,
+          allocated_amount: 0,
+        });
+      });
+      continue;
     }
 
     const n = activeLines.length;

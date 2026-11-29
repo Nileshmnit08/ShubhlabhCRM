@@ -11,6 +11,7 @@ import {
   TouchableOpacity,
   Modal,
   Alert,
+  ActivityIndicator,
 } from 'react-native';
 import {
   Search,
@@ -29,6 +30,7 @@ import Header from '../components/Header';
 import EmptyState from '../components/EmptyState';
 import { useLabourHisaab } from '../context/LabourHisaabContext';
 import { formatRupees } from '../utils/shareWhatsApp';
+import { formatHindiDate } from '../utils/dates';
 
 export default function LabourListScreen({ navigation }) {
   const {
@@ -36,9 +38,25 @@ export default function LabourListScreen({ navigation }) {
     addLabourer,
     renameLabourer,
     toggleLabourerStatus,
+    isLabourerActiveOnDate,
+    selectedDate,
     getLabourerStatement,
     selectedMonth,
+    contractorName,
   } = useLabourHisaab();
+
+  // Helper: Get labourer active status for the currently selected working date
+  const getLabActive = (lab) => {
+    return typeof isLabourerActiveOnDate === 'function'
+      ? isLabourerActiveOnDate(lab.id, selectedDate)
+      : lab.isActive;
+  };
+
+  const activeCount = useMemo(() => {
+    return labourers.filter(l => getLabActive(l)).length;
+  }, [labourers, selectedDate, isLabourerActiveOnDate]);
+
+  const inactiveCount = labourers.length - activeCount;
 
   // Search and filter states
   const [searchQuery, setSearchQuery] = useState('');
@@ -54,16 +72,34 @@ export default function LabourListScreen({ navigation }) {
   const [newPhone, setNewPhone] = useState('');
   const [newRole, setNewRole] = useState('सामान्य मजदूर');
   const [newNotes, setNewNotes] = useState('');
+  const [newIsActive, setNewIsActive] = useState(true);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [togglingId, setTogglingId] = useState(null);
 
   // Form state for Rename
   const [renameValue, setRenameValue] = useState('');
 
+  // Auto-generated Labourer Code Preview (LH-LAB-XXX)
+  const previewLabourerCode = useMemo(() => {
+    let maxNum = 0;
+    (labourers || []).forEach(l => {
+      const match = String(l.id).match(/LH_LAB_(\d+)/i);
+      if (match) {
+        const num = parseInt(match[1], 10);
+        if (num > maxNum) maxNum = num;
+      }
+    });
+    return `LH_LAB_${String(maxNum + 1).padStart(3, '0')}`;
+  }, [labourers]);
+
   // Filtered labourers
   const filteredLabourers = useMemo(() => {
     return labourers.filter((lab) => {
+      const isLabActive = getLabActive(lab);
+
       // Status filter
-      if (statusFilter === 'active' && !lab.isActive) return false;
-      if (statusFilter === 'inactive' && lab.isActive) return false;
+      if (statusFilter === 'active' && !isLabActive) return false;
+      if (statusFilter === 'inactive' && isLabActive) return false;
 
       // Search query
       if (searchQuery.trim()) {
@@ -76,25 +112,37 @@ export default function LabourListScreen({ navigation }) {
       }
       return true;
     });
-  }, [labourers, statusFilter, searchQuery]);
+  }, [labourers, statusFilter, searchQuery, selectedDate, isLabourerActiveOnDate]);
 
-  // Handler: Add Labourer
-  const handleAddLabourerSubmit = () => {
+  // Handler: Add Labourer (Preserves inputs on failure; enforces duplicate check)
+  const handleAddLabourerSubmit = async () => {
     if (!newName.trim()) {
       Alert.alert('त्रुटि', 'कृपया मजदूर का नाम दर्ज करें।');
       return;
     }
-    const created = addLabourer({
-      name: newName,
-      phone: newPhone,
-      role: newRole,
-      notes: newNotes,
-    });
-    setNewName('');
-    setNewPhone('');
-    setNewNotes('');
-    setShowAddModal(false);
-    Alert.alert('सफलता', `${created.name} (आईडी: ${created.id}) को सफलतापूर्वक जोड़ दिया गया।`);
+    setIsSubmitting(true);
+    try {
+      const created = await addLabourer({
+        name: newName,
+        phone: newPhone,
+        role: newRole,
+        notes: newNotes,
+        isActive: newIsActive,
+        joinDate: selectedDate,
+        localCode: previewLabourerCode,
+      });
+      setNewName('');
+      setNewPhone('');
+      setNewNotes('');
+      setNewIsActive(true);
+      setShowAddModal(false);
+      Alert.alert('सफलता', `${created.name} (कोड: ${created.id}) को सफलतापूर्वक जोड़ दिया गया।`);
+    } catch (err) {
+      console.error('[LH-MAZDOOR] Add labourer error:', err);
+      Alert.alert('पंजीकरण विफल', err?.message || 'मजदूर को जोड़ने में त्रुटि हुई।');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   // Handler: Open Rename Modal
@@ -115,20 +163,22 @@ export default function LabourListScreen({ navigation }) {
     Alert.alert('नाम अपडेट हुआ', `मजदूर का नाम बदलकर "${renameValue.trim()}" कर दिया गया। आईडी (${targetLabourer.id}) व इतिहास सुरक्षित है।`);
   };
 
-  // Handler: Toggle Active/Inactive
-  const handleToggleStatus = (lab) => {
-    const actionText = lab.isActive ? 'निष्क्रिय' : 'सक्रिय';
-    Alert.alert(
-      `${actionText} करें?`,
-      `क्या आप ${lab.name} को ${actionText} करना चाहते हैं?`,
-      [
-        { text: 'रद्द करें', style: 'cancel' },
-        {
-          text: actionText,
-          onPress: () => toggleLabourerStatus(lab.id),
-        },
-      ]
-    );
+  // Handler: Direct Active/Inactive Toggle (LH-LABOUR-LIFECYCLE-FIX-03)
+  const handleToggleStatus = async (lab) => {
+    if (togglingId) return; // Prevent duplicate rapid requests (TEST J)
+    setTogglingId(lab.id);
+    try {
+      const nextActive = await toggleLabourerStatus(lab.id, selectedDate);
+      Alert.alert(
+        'स्थिति अपडेट सफल',
+        `${lab.name} को ${formatHindiDate(selectedDate)} के लिए ${nextActive ? 'सक्रिय' : 'निष्क्रिय'} कर दिया गया।`
+      );
+    } catch (err) {
+      console.error('[LH-MAZDOOR] Status toggle error:', err);
+      Alert.alert('स्थिति अपडेट विफल', err?.message || 'मजदूर की स्थिति अपडेट नहीं हो सकी।');
+    } finally {
+      setTogglingId(null);
+    }
   };
 
   return (
@@ -136,7 +186,7 @@ export default function LabourListScreen({ navigation }) {
       {/* Header */}
       <Header
         title="मज़दूर प्रबंधन"
-        subtitle={`${labourers.filter(l => l.isActive).length} सक्रिय मजदूर | Labour Management`}
+        subtitle={`${activeCount} सक्रिय मजदूर | ${formatHindiDate(selectedDate)}`}
         showSettings={false}
       />
 
@@ -171,7 +221,7 @@ export default function LabourListScreen({ navigation }) {
                   statusFilter === 'active' && styles.filterChipTextActive,
                 ]}
               >
-                सक्रिय ({labourers.filter(l => l.isActive).length})
+                सक्रिय ({activeCount})
               </Text>
             </TouchableOpacity>
 
@@ -199,7 +249,7 @@ export default function LabourListScreen({ navigation }) {
                   statusFilter === 'inactive' && styles.filterChipTextActive,
                 ]}
               >
-                निष्क्रिय ({labourers.filter(l => !l.isActive).length})
+                निष्क्रिय ({inactiveCount})
               </Text>
             </TouchableOpacity>
           </View>
@@ -232,19 +282,23 @@ export default function LabourListScreen({ navigation }) {
           ) : (
             filteredLabourers.map((lab) => {
               const statement = getLabourerStatement(lab.id, selectedMonth);
+              const isLabActive = getLabActive(lab);
               return (
-                <TouchableOpacity
+                <View
                   key={lab.id}
-                  style={[styles.labourerCard, !lab.isActive && styles.inactiveCard]}
-                  onPress={() => navigation.navigate('LabourDetailScreen', { labourerId: lab.id })}
-                  activeOpacity={0.7}
+                  style={[styles.labourerCard, !isLabActive && styles.inactiveCard]}
                 >
-                  <View style={styles.cardMainRow}>
+                  {/* Card Main Info Row (Navigates to Detail Screen) */}
+                  <TouchableOpacity
+                    style={styles.cardMainRow}
+                    onPress={() => navigation.navigate('LabourDetailScreen', { labourerId: lab.id })}
+                    activeOpacity={0.7}
+                  >
                     {/* Avatar Circle */}
                     <View
                       style={[
                         styles.avatarCircle,
-                        { backgroundColor: lab.isActive ? lab.avatarColor : '#94A3B8' },
+                        { backgroundColor: isLabActive ? lab.avatarColor : '#94A3B8' },
                       ]}
                     >
                       <Text style={styles.avatarInitials}>
@@ -290,26 +344,40 @@ export default function LabourListScreen({ navigation }) {
                     </View>
 
                     <ChevronRight size={18} color={theme.colors.textMuted} />
-                  </View>
+                  </TouchableOpacity>
 
-                  {/* Actions Bar */}
+                  {/* Actions Bar (Clean sibling View — No Touchable nesting) */}
                   <View style={styles.cardActionsBar}>
-                    {/* Active/Inactive Toggle */}
+                    {/* Active/Inactive Toggle with debounce and loading indicator */}
                     <TouchableOpacity
                       style={[
                         styles.actionPill,
-                        lab.isActive ? styles.statusActivePill : styles.statusInactivePill,
+                        isLabActive ? styles.statusActivePill : styles.statusInactivePill,
+                        togglingId === lab.id && styles.actionPillBusy,
                       ]}
                       onPress={() => handleToggleStatus(lab)}
+                      disabled={togglingId === lab.id}
+                      activeOpacity={0.7}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${lab.name} को ${isLabActive ? 'निष्क्रिय' : 'सक्रिय'} करें`}
                     >
-                      <Power size={12} color={lab.isActive ? theme.colors.successDark : '#4B5563'} />
+                      {togglingId === lab.id ? (
+                        <ActivityIndicator
+                          size="small"
+                          color={isLabActive ? theme.colors.successDark : '#4B5563'}
+                          style={{ marginRight: 4 }}
+                        />
+                      ) : (
+                        <Power size={13} color={isLabActive ? theme.colors.successDark : '#4B5563'} />
+                      )}
                       <Text
                         style={[
                           styles.actionPillText,
-                          lab.isActive ? styles.statusActiveText : styles.statusInactiveText,
+                          isLabActive ? styles.statusActiveText : styles.statusInactiveText,
                         ]}
                       >
-                        {lab.isActive ? 'सक्रिय (Active)' : 'निष्क्रिय (Inactive)'}
+                        {isLabActive ? 'सक्रिय (Active)' : 'निष्क्रिय (Inactive)'}
                       </Text>
                     </TouchableOpacity>
 
@@ -317,6 +385,8 @@ export default function LabourListScreen({ navigation }) {
                     <TouchableOpacity
                       style={styles.renamePill}
                       onPress={() => handleOpenRename(lab)}
+                      activeOpacity={0.7}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                     >
                       <Edit2 size={12} color={theme.colors.primaryDark} />
                       <Text style={styles.renamePillText}>नाम बदलें</Text>
@@ -328,11 +398,13 @@ export default function LabourListScreen({ navigation }) {
                       onPress={() =>
                         navigation.navigate('IndividualStatementModal', { labourerId: lab.id })
                       }
+                      activeOpacity={0.7}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                     >
                       <Text style={styles.historyPillText}>हिसाब पर्ची 📄</Text>
                     </TouchableOpacity>
                   </View>
-                </TouchableOpacity>
+                </View>
               );
             })
           )}
@@ -340,37 +412,54 @@ export default function LabourListScreen({ navigation }) {
       </View>
 
       {/* ======================================================== */}
-      {/* MODAL 1: ADD LABOURER */}
+      {/* MODAL 1: ADD LABOURER (LH-LABOUR-LIFECYCLE-FIX-03) */}
       {/* ======================================================== */}
       <Modal visible={showAddModal} transparent animationType="slide">
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>+ नया मजदूर जोड़ें</Text>
-              <TouchableOpacity onPress={() => setShowAddModal(false)}>
+              <Text style={styles.modalTitle}>+ नया मजदूर पंजीकरण</Text>
+              <TouchableOpacity onPress={() => !isSubmitting && setShowAddModal(false)}>
                 <X size={20} color={theme.colors.textPrimary} />
               </TouchableOpacity>
             </View>
 
             <View style={styles.modalForm}>
+              {/* Auto-generated Code & Contractor Association Badges */}
+              <View style={styles.modalMetaRow}>
+                <View style={styles.metaBadge}>
+                  <Text style={styles.metaBadgeLabel}>मजदूर कोड (Auto):</Text>
+                  <Text style={styles.metaBadgeVal}>{previewLabourerCode}</Text>
+                </View>
+                <View style={styles.metaBadge}>
+                  <Text style={styles.metaBadgeLabel}>खाता / ठेकेदार:</Text>
+                  <Text style={styles.metaBadgeVal} numberOfLines={1}>
+                    {contractorName || 'मुख्य खाता'}
+                  </Text>
+                </View>
+              </View>
+
               <View style={styles.formGroup}>
-                <Text style={styles.formLabel}>मजदूर का नाम *</Text>
+                <Text style={styles.formLabel}>मजदूर का पूरा नाम *</Text>
                 <TextInput
                   style={styles.formInput}
                   value={newName}
                   onChangeText={setNewName}
                   placeholder="उदा. रमेश कुमार"
+                  editable={!isSubmitting}
                 />
               </View>
 
               <View style={styles.formGroup}>
-                <Text style={styles.formLabel}>मोबाइल नंबर</Text>
+                <Text style={styles.formLabel}>मोबाइल नंबर (10 अंक)</Text>
                 <TextInput
                   style={styles.formInput}
                   keyboardType="phone-pad"
                   value={newPhone}
                   onChangeText={setNewPhone}
                   placeholder="उदा. 9829012345"
+                  maxLength={10}
+                  editable={!isSubmitting}
                 />
               </View>
 
@@ -381,16 +470,67 @@ export default function LabourListScreen({ navigation }) {
                   value={newRole}
                   onChangeText={setNewRole}
                   placeholder="उदा. लोडिंग वर्कर / मिस्त्री / सिलाई"
+                  editable={!isSubmitting}
                 />
               </View>
 
+              {/* Initial Active Status Selector */}
               <View style={styles.formGroup}>
-                <Text style={styles.formLabel}>टिप्पणी / विवरण</Text>
+                <Text style={styles.formLabel}>प्रारंभिक स्थिति (Initial Status):</Text>
+                <View style={styles.initialStatusRow}>
+                  <TouchableOpacity
+                    style={[
+                      styles.statusSelectChip,
+                      newIsActive && styles.statusSelectChipActive,
+                    ]}
+                    onPress={() => setNewIsActive(true)}
+                  >
+                    <Power size={13} color={newIsActive ? '#FFF' : '#137A38'} />
+                    <Text
+                      style={[
+                        styles.statusSelectChipText,
+                        newIsActive && styles.statusSelectChipTextActive,
+                      ]}
+                    >
+                      सक्रिय (Active)
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[
+                      styles.statusSelectChip,
+                      !newIsActive && styles.statusSelectChipInactive,
+                    ]}
+                    onPress={() => setNewIsActive(false)}
+                  >
+                    <Power size={13} color={!newIsActive ? '#FFF' : '#4B5563'} />
+                    <Text
+                      style={[
+                        styles.statusSelectChipText,
+                        !newIsActive && styles.statusSelectChipTextActive,
+                      ]}
+                    >
+                      निष्क्रिय (Inactive)
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              {/* Effective Working Date */}
+              <View style={styles.effectiveDateBox}>
+                <Text style={styles.effectiveDateText}>
+                  📅 प्रभावी कार्य तारीख: <Text style={{ fontWeight: '800' }}>{formatHindiDate(selectedDate)}</Text>
+                </Text>
+              </View>
+
+              <View style={styles.formGroup}>
+                <Text style={styles.formLabel}>टिप्पणी / विवरण (वैकल्पिक)</Text>
                 <TextInput
                   style={styles.formInput}
                   value={newNotes}
                   onChangeText={setNewNotes}
                   placeholder="उदा. निवासी, विशेष कौशल"
+                  editable={!isSubmitting}
                 />
               </View>
             </View>
@@ -399,16 +539,24 @@ export default function LabourListScreen({ navigation }) {
               <TouchableOpacity
                 style={styles.cancelBtn}
                 onPress={() => setShowAddModal(false)}
+                disabled={isSubmitting}
               >
                 <Text style={styles.cancelBtnText}>रद्द करें</Text>
               </TouchableOpacity>
 
               <TouchableOpacity
-                style={styles.submitBtn}
+                style={[styles.submitBtn, isSubmitting && { opacity: 0.7 }]}
                 onPress={handleAddLabourerSubmit}
+                disabled={isSubmitting}
               >
-                <Check size={18} color="#FFF" />
-                <Text style={styles.submitBtnText}>मजदूर जोड़ें</Text>
+                {isSubmitting ? (
+                  <ActivityIndicator size="small" color="#FFF" />
+                ) : (
+                  <Check size={18} color="#FFF" />
+                )}
+                <Text style={styles.submitBtnText}>
+                  {isSubmitting ? 'पंजीकृत हो रहा है...' : 'मजदूर जोड़ें'}
+                </Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -785,6 +933,79 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '800',
     color: '#FFF',
+  },
+  actionPillBusy: {
+    opacity: 0.6,
+  },
+  modalMetaRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 4,
+  },
+  metaBadge: {
+    flex: 1,
+    backgroundColor: theme.colors.surfaceVariant,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: theme.colors.surfaceBorder,
+  },
+  metaBadgeLabel: {
+    fontSize: 10,
+    color: theme.colors.textMuted,
+    fontWeight: '600',
+  },
+  metaBadgeVal: {
+    fontSize: 12,
+    color: theme.colors.textPrimary,
+    fontWeight: '800',
+    marginTop: 2,
+  },
+  initialStatusRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 4,
+  },
+  statusSelectChip: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 8,
+    borderRadius: 8,
+    backgroundColor: '#F1F5F9',
+    borderWidth: 1.5,
+    borderColor: '#E2E8F0',
+  },
+  statusSelectChipActive: {
+    backgroundColor: '#137A38',
+    borderColor: '#137A38',
+  },
+  statusSelectChipInactive: {
+    backgroundColor: '#4B5563',
+    borderColor: '#4B5563',
+  },
+  statusSelectChipText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#334155',
+  },
+  statusSelectChipTextActive: {
+    color: '#FFFFFF',
+  },
+  effectiveDateBox: {
+    backgroundColor: '#FEF3C7',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+  },
+  effectiveDateText: {
+    fontSize: 12,
+    color: '#92400E',
   },
   idPreserveNotice: {
     flexDirection: 'row',

@@ -289,8 +289,18 @@ export const INITIAL_WORK_ENTRIES = [
     totalKg: 125000,
     totalBatches: 0,
     totalAmount: 168240, // ₹ 1,68,240 (Matches snapshot exact total)
+    workingDays: 26,
+    isRollup: true,
     notes: 'अक्टूबर माह 26 कार्य दिवस कुल उत्पादन',
     participatingLabourerIds: ['LH_LAB_001', 'LH_LAB_002', 'LH_LAB_003', 'LH_LAB_004', 'LH_LAB_005', 'LH_LAB_006'],
+    allocations: [
+      { labourerId: 'LH_LAB_001', allocatedAmount: 28040 },
+      { labourerId: 'LH_LAB_002', allocatedAmount: 28040 },
+      { labourerId: 'LH_LAB_003', allocatedAmount: 28040 },
+      { labourerId: 'LH_LAB_004', allocatedAmount: 28040 },
+      { labourerId: 'LH_LAB_005', allocatedAmount: 28040 },
+      { labourerId: 'LH_LAB_006', allocatedAmount: 28040 },
+    ],
     createdAt: '2026-10-31T18:00:00',
   },
 ];
