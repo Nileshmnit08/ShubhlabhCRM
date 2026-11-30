@@ -156,11 +156,15 @@ export function calculateExpenseDeductionForLabourer(expense, labourerId) {
     return 0;
   }
 
-  const amount = Number(expense.amount) || 0;
+  const amount = Number(expense.amount ?? expense.allocated_amount) || 0;
+  if (expense.labourerId === labourerId || expense.labourer_id === labourerId) {
+    return amount;
+  }
+
   const allocatedIds = expense.allocatedLabourerIds || [];
 
-  if (expense.allocationType === 'individual') {
-    return allocatedIds.includes(labourerId) ? amount : 0;
+  if (expense.allocationType === 'individual' || (!expense.allocationType && (expense.labourerId || expense.labourer_id))) {
+    return (allocatedIds.includes(labourerId) || expense.labourerId === labourerId || expense.labourer_id === labourerId) ? amount : 0;
   }
 
   if (expense.allocationType === 'group') {
@@ -188,19 +192,35 @@ export function parseDayStatusKey(key) {
 
 export function isLabourerActiveOnDay(dayStatusMap = {}, contractorId, workDate, labourerId, defaultActive = true) {
   if (!dayStatusMap || typeof dayStatusMap !== 'object') return defaultActive;
-  const specificKey = makeDayStatusKey(contractorId, workDate, labourerId);
-  if (dayStatusMap[specificKey] !== undefined) {
-    return Boolean(dayStatusMap[specificKey]);
+  
+  const idCandidates = [];
+  if (typeof labourerId === 'object' && labourerId !== null) {
+    if (labourerId.id) idCandidates.push(String(labourerId.id));
+    if (labourerId.local_id) idCandidates.push(String(labourerId.local_id));
+    if (labourerId.localId) idCandidates.push(String(labourerId.localId));
+    if (labourerId.serverId) idCandidates.push(String(labourerId.serverId));
+  } else if (labourerId != null) {
+    idCandidates.push(String(labourerId));
   }
-  const wildcardKey = makeDayStatusKey('ALL', workDate, labourerId);
-  if (dayStatusMap[wildcardKey] !== undefined) {
-    return Boolean(dayStatusMap[wildcardKey]);
-  }
+
   const d = String(workDate || '').slice(0, 10);
-  const shortKey = `${d}_${labourerId}`;
-  if (dayStatusMap[shortKey] !== undefined) {
-    return Boolean(dayStatusMap[shortKey]);
+  const cId = contractorId || 'ALL';
+
+  for (const candidate of idCandidates) {
+    const specificKey = makeDayStatusKey(cId, d, candidate);
+    if (dayStatusMap[specificKey] !== undefined) {
+      return Boolean(dayStatusMap[specificKey]);
+    }
+    const wildcardKey = makeDayStatusKey('ALL', d, candidate);
+    if (dayStatusMap[wildcardKey] !== undefined) {
+      return Boolean(dayStatusMap[wildcardKey]);
+    }
+    const shortKey = `${d}_${candidate}`;
+    if (dayStatusMap[shortKey] !== undefined) {
+      return Boolean(dayStatusMap[shortKey]);
+    }
   }
+
   return defaultActive;
 }
 
@@ -276,24 +296,28 @@ export function redistributeDailyWorkAllocations({
       labourers.forEach(l => {
         const cId = entry.contractorId || contractorId;
         if (l.contractorId && cId && l.contractorId !== cId) return;
-        if (l.joinDate && targetDate && l.joinDate > targetDate) return;
-        const isActive = isLabourerActiveOnDay(dayStatusMap, cId, targetDate, l.id, l.isActive ?? true);
+        const joinDate = l.joinDate || l.join_date || l.joining_date;
+        if (joinDate && targetDate && joinDate > targetDate) return;
+        const defaultActive = (l.active_status !== false) && (l.isActive ?? true);
+        const isActive = isLabourerActiveOnDay(dayStatusMap, cId, targetDate, l, defaultActive);
         if (isActive && !participants.includes(l.id)) {
           participants.push(l.id);
         }
       });
 
       participants = participants.filter(id => {
-        const l = labourers.find(x => x.id === id);
-        return !l || !l.joinDate || l.joinDate <= targetDate;
+        const l = labourers.find(x => x.id === id || x.local_id === id || x.localId === id);
+        const joinDate = l?.joinDate || l?.join_date || l?.joining_date;
+        return !l || !joinDate || joinDate <= targetDate;
       });
     }
 
     const activeParticipants = participants.filter(id => {
-      const lab = labourers.find(l => l.id === id);
-      if (lab && lab.joinDate && targetDate && lab.joinDate > targetDate) return false;
-      const defaultActive = lab?.isActive ?? true;
-      return isLabourerActiveOnDay(dayStatusMap, entry.contractorId || contractorId, targetDate, id, defaultActive);
+      const lab = labourers.find(l => l.id === id || l.local_id === id || l.localId === id);
+      const joinDate = lab?.joinDate || lab?.join_date || lab?.joining_date;
+      if (lab && joinDate && targetDate && joinDate > targetDate) return false;
+      const defaultActive = lab ? ((lab.active_status !== false) && (lab.isActive ?? true)) : true;
+      return isLabourerActiveOnDay(dayStatusMap, entry.contractorId || contractorId, targetDate, lab || id, defaultActive);
     });
 
     const newAllocations = distributeDayWorkAllocation(entry.totalAmount, participants, activeParticipants);
@@ -332,9 +356,10 @@ export function needsDailyRedistribution({
   const activeLabourers = labourers.filter(l => {
     const cId = contractorId || l.contractorId;
     if (l.contractorId && cId && l.contractorId !== cId) return false;
-    if (l.joinDate && targetDate && l.joinDate > targetDate) return false;
-    const defaultActive = l.isActive ?? true;
-    return isLabourerActiveOnDay(dayStatusMap, cId, targetDate, l.id, defaultActive);
+    const joinDate = l.joinDate || l.join_date || l.joining_date;
+    if (joinDate && targetDate && joinDate > targetDate) return false;
+    const defaultActive = (l.active_status !== false) && (l.isActive ?? true);
+    return isLabourerActiveOnDay(dayStatusMap, cId, targetDate, l, defaultActive);
   });
 
   const activeIds = new Set(activeLabourers.map(l => l.id));
@@ -658,8 +683,10 @@ export function calculateLabourerStatement({
   daySummaryMap.forEach((ds, d) => {
     if (Array.isArray(labourers) && labourers.length > 0) {
       labourers.forEach(l => {
-        if (l.joinDate && d && l.joinDate > d) return;
-        const isActive = isLabourerActiveOnDay(dayStatusMap, l.contractorId || contractorId, d, l.id, l.isActive ?? true);
+        const joinDate = l.joinDate || l.join_date || l.joining_date;
+        if (joinDate && d && joinDate > d) return;
+        const defaultActive = (l.active_status !== false) && (l.isActive ?? true);
+        const isActive = isLabourerActiveOnDay(dayStatusMap, l.contractorId || contractorId, d, l, defaultActive);
         if (isActive) {
           ds.activeLabourers.add(l.id);
         }
@@ -692,7 +719,8 @@ export function calculateLabourerStatement({
 
     if (isParticipant) {
       let earnedForThisEntry = 0;
-      if (labourer.joinDate && entry.date && labourer.joinDate > entry.date) {
+      const labJoinDate = labourer.joinDate || labourer.join_date || labourer.joining_date;
+      if (labJoinDate && entry.date && labJoinDate > entry.date) {
         earnedForThisEntry = 0;
       } else if (explicitAlloc) {
         earnedForThisEntry = (Number(explicitAlloc.allocatedAmount) || 0);

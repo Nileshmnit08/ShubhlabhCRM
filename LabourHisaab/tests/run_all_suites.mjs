@@ -13,7 +13,8 @@ const suites = [
   'LabourHisaab/tests/test_lh_report_active_labour_count_fix_10.mjs',
   'LabourHisaab/tests/test_lh_equal_distribution_critical_fix_11.mjs',
   'LabourHisaab/tests/test_lh_historical_daily_redistribution_audit_12.mjs',
-  'LabourHisaab/tests/test_lh_crm_mobile_period_reconciliation_13.mjs'
+  'LabourHisaab/tests/test_lh_crm_mobile_period_reconciliation_13.mjs',
+  'LabourHisaab/tests/test_lh_november_mobile_crm_reconciliation_14.mjs'
 ];
 
 let totalPassed = 0;

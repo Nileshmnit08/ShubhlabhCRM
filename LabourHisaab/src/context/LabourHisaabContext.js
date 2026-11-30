@@ -638,7 +638,11 @@ export function LabourHisaabProvider({ children }) {
     }
     const currentActive = isLabourerActiveOnDate(id, date);
     const nextActive = !currentActive;
+    const labUuid = lab?.serverId || (String(id).includes('-') && String(id).length === 36 ? id : null);
+    const targetLabId = labUuid || String(id);
     const statusKey = makeDayStatusKey(scope.activeId, date, id);
+    const wildcardKey = makeDayStatusKey('ALL', date, id);
+    const shortKey = `${date}_${id}`;
 
     const statusItem = {
       id: statusKey,
@@ -649,7 +653,12 @@ export function LabourHisaabProvider({ children }) {
       updatedAt: new Date().toISOString(),
     };
 
-    const nextDayStatusList = upsertById(dayStatusList, statusItem);
+    let nextDayStatusList = upsertById(dayStatusList, statusItem);
+    nextDayStatusList = upsertById(nextDayStatusList, { ...statusItem, id: wildcardKey, contractorId: 'ALL' });
+    if (labUuid) {
+      nextDayStatusList = upsertById(nextDayStatusList, { ...statusItem, id: makeDayStatusKey(scope.activeId, date, labUuid), labourerId: labUuid });
+      nextDayStatusList = upsertById(nextDayStatusList, { ...statusItem, id: makeDayStatusKey('ALL', date, labUuid), contractorId: 'ALL', labourerId: labUuid });
+    }
     setDayStatusList(nextDayStatusList);
 
     // Persist day-wise status to durable device storage
@@ -663,13 +672,12 @@ export function LabourHisaabProvider({ children }) {
         const { error: rpcErr } = await supabase.rpc('lh_set_labourer_day_status', {
           p_contractor: scope.activeId,
           p_work_date: date,
-          p_labourer_id: String(id),
+          p_labourer_id: targetLabId,
           p_is_active: nextActive,
           p_reason: 'Mobile app status toggle',
         });
         if (rpcErr) {
           console.warn('[LH-SUPABASE] lh_set_labourer_day_status RPC error, falling back:', rpcErr);
-          const labUuid = lab?.serverId || (String(id).includes('-') && String(id).length === 36 ? id : null);
           if (labUuid) {
             await supabase.from('labour_daily_labourer_status').upsert({
               contractor_id: scope.activeId,
@@ -689,7 +697,17 @@ export function LabourHisaabProvider({ children }) {
     labourDatabaseService.toggleLabourerActive(id).catch(() => {});
 
     // Create updated map for immediate synchronous redistribution
-    const updatedMap = { ...dayStatusMap, [statusKey]: nextActive };
+    const updatedMap = {
+      ...dayStatusMap,
+      [statusKey]: nextActive,
+      [wildcardKey]: nextActive,
+      [shortKey]: nextActive,
+    };
+    if (labUuid) {
+      updatedMap[makeDayStatusKey(scope.activeId, date, labUuid)] = nextActive;
+      updatedMap[makeDayStatusKey('ALL', date, labUuid)] = nextActive;
+      updatedMap[`${date}_${labUuid}`] = nextActive;
+    }
 
     // Redistribute day's work entries across all active labourers (LH-HISTORICAL-DAILY-REDISTRIBUTION-AUDIT-12)
     const redistributedEntries = redistributeDailyWorkAllocations({
@@ -1212,6 +1230,10 @@ export function LabourHisaabProvider({ children }) {
       // Earned from allocations
       let labEarned = 0;
       effectiveMonthWork.forEach(wEntry => {
+        const labJoinDate = lab.joinDate || lab.join_date || lab.joining_date;
+        if (labJoinDate && wEntry.date && labJoinDate > wEntry.date) {
+          return;
+        }
         const explicitAlloc = (wEntry.allocations || []).find(a => a.labourerId === lab.id);
         const participants = wEntry.participatingLabourerIds || [];
         const isParticipant = explicitAlloc || participants.includes(lab.id);

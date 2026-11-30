@@ -308,14 +308,24 @@ export function detailedLabourerLedger({
     }
   });
 
+  // Canonical ID mapping to unify UUID and local_id
+  const canonicalMap = new Map();
+  Object.values(labourersById || {}).forEach(lab => {
+    if (lab.id) canonicalMap.set(String(lab.id), lab.id);
+    if (lab.local_id) canonicalMap.set(String(lab.local_id), lab.id);
+    if (lab.localId) canonicalMap.set(String(lab.localId), lab.id);
+  });
+
   const getLabourer = (id) => {
-    if (!by.has(id)) {
-      const lab = labourersById[id] || {};
-      by.set(id, {
-        id,
+    const rawId = String(id || '');
+    const canonicalId = canonicalMap.get(rawId) || id;
+    if (!by.has(canonicalId)) {
+      const lab = labourersById[canonicalId] || labourersById[rawId] || {};
+      by.set(canonicalId, {
+        id: canonicalId,
         name: lab.name || '—',
-        localId: lab.local_id || '',
-        active: lab.active_status !== false,
+        localId: lab.local_id || lab.localId || '',
+        active: (lab.active_status !== false) && (lab.isActive !== false),
         workingDaysSet: new Set(),
         approvedDays: new Set(),
         pendingDays: new Set(),
@@ -328,8 +338,13 @@ export function detailedLabourerLedger({
         deductionHistory: [],
       });
     }
-    return by.get(id);
+    return by.get(canonicalId);
   };
+
+  // Pre-seed all registered labourers so all roster members appear in ledger
+  Object.keys(labourersById || {}).forEach(id => {
+    getLabourer(id);
+  });
 
   lines.forEach(l => {
     const r = getLabourer(l.labourer_id);
@@ -799,14 +814,36 @@ export function saveDayStatusToStorage(statusMap = {}) {
 }
 
 export function isLabourerActiveOnDay(dayStatusMap = {}, contractorId, workDate, labourerId, defaultActive = true) {
-  const specificKey = makeDayStatusKey(contractorId, workDate, labourerId);
-  if (dayStatusMap[specificKey] !== undefined) {
-    return Boolean(dayStatusMap[specificKey]);
+  if (!dayStatusMap || typeof dayStatusMap !== 'object') return defaultActive;
+  
+  const idCandidates = [];
+  if (typeof labourerId === 'object' && labourerId !== null) {
+    if (labourerId.id) idCandidates.push(String(labourerId.id));
+    if (labourerId.local_id) idCandidates.push(String(labourerId.local_id));
+    if (labourerId.localId) idCandidates.push(String(labourerId.localId));
+    if (labourerId.serverId) idCandidates.push(String(labourerId.serverId));
+  } else if (labourerId != null) {
+    idCandidates.push(String(labourerId));
   }
-  const wildcardKey = makeDayStatusKey('ALL', workDate, labourerId);
-  if (dayStatusMap[wildcardKey] !== undefined) {
-    return Boolean(dayStatusMap[wildcardKey]);
+
+  const d = String(workDate || '').slice(0, 10);
+  const cId = contractorId || 'ALL';
+
+  for (const candidate of idCandidates) {
+    const specificKey = makeDayStatusKey(cId, d, candidate);
+    if (dayStatusMap[specificKey] !== undefined) {
+      return Boolean(dayStatusMap[specificKey]);
+    }
+    const wildcardKey = makeDayStatusKey('ALL', d, candidate);
+    if (dayStatusMap[wildcardKey] !== undefined) {
+      return Boolean(dayStatusMap[wildcardKey]);
+    }
+    const shortKey = `${d}_${candidate}`;
+    if (dayStatusMap[shortKey] !== undefined) {
+      return Boolean(dayStatusMap[shortKey]);
+    }
   }
+
   return defaultActive;
 }
 
@@ -842,14 +879,27 @@ export function canToggleLabourerStatus(dayLabourers = [], targetLabourerId, nex
  * - Always calculates from the original calculated_labour_amount to prevent repeated drift.
  * - Leaves all other dates completely untouched.
  */
-export function redistributeDailyLabour({
-  workDate,
-  contractorId = 'ALL',
-  entries = [],
-  lines = [],
-  dayStatusMap = {},
-  labourers = [],
-}) {
+export function redistributeDailyLabour(arg1, arg2, arg3, arg4, arg5, arg6) {
+  let workDate, contractorId, entries, lines, dayStatusMap, labourers;
+
+  if (typeof arg1 === 'string' && (typeof arg2 === 'string' || arg3 !== undefined)) {
+    // Positional signature: (contractorId, workDate, entries, lines, dayStatusMap, labourers)
+    contractorId = arg1 || 'ALL';
+    workDate = arg2;
+    entries = Array.isArray(arg3) ? arg3 : [];
+    lines = Array.isArray(arg4) ? arg4 : [];
+    dayStatusMap = (typeof arg5 === 'object' && arg5 !== null) ? arg5 : {};
+    labourers = Array.isArray(arg6) ? arg6 : [];
+  } else {
+    // Object signature: ({ workDate, contractorId, entries, lines, dayStatusMap, labourers })
+    const opts = (typeof arg1 === 'object' && arg1 !== null) ? arg1 : {};
+    workDate = opts.workDate;
+    contractorId = opts.contractorId || 'ALL';
+    entries = Array.isArray(opts.entries) ? opts.entries : [];
+    lines = Array.isArray(opts.lines) ? opts.lines : [];
+    dayStatusMap = opts.dayStatusMap || {};
+    labourers = Array.isArray(opts.labourers) ? opts.labourers : [];
+  }
   const targetDate = String(workDate || '').slice(0, 10);
   if (!targetDate) return [...lines];
 
@@ -895,8 +945,9 @@ export function redistributeDailyLabour({
         const joinDate = l.join_date || l.joining_date || l.joinDate;
         if (joinDate && targetDate && joinDate > targetDate) return;
         const defaultActive = (l.active_status !== false) && (l.isActive ?? true);
-        const isActive = isLabourerActiveOnDay(dayStatusMap, cId, targetDate, l.id, defaultActive);
-        if (isActive && !entryLabourerIds.has(l.id)) {
+        const isActive = isLabourerActiveOnDay(dayStatusMap, cId, targetDate, l, defaultActive);
+        const alreadyHas = entryLabourerIds.has(l.id) || (l.local_id && entryLabourerIds.has(l.local_id)) || (l.localId && entryLabourerIds.has(l.localId));
+        if (isActive && !alreadyHas) {
           entryLines.push({
             allocation_id: `alloc_${entryId}_${l.id}`,
             work_entry_id: entryId,
@@ -918,14 +969,14 @@ export function redistributeDailyLabour({
     const inactiveLines = [];
 
     entryLines.forEach(line => {
-      const lab = Array.isArray(labourers) ? labourers.find(x => x.id === line.labourer_id) : null;
+      const lab = Array.isArray(labourers) ? labourers.find(x => x.id === line.labourer_id || x.local_id === line.labourer_id || x.localId === line.labourer_id) : null;
       const joinDate = lab?.join_date || lab?.joining_date || lab?.joinDate;
       if (joinDate && targetDate && joinDate > targetDate) {
         inactiveLines.push(line);
         return;
       }
       const defaultActive = lab ? ((lab.active_status !== false) && (lab.isActive ?? true)) : true;
-      const active = isLabourerActiveOnDay(dayStatusMap, line.contractor_id || entry.contractor_id, targetDate, line.labourer_id, defaultActive);
+      const active = isLabourerActiveOnDay(dayStatusMap, line.contractor_id || entry.contractor_id, targetDate, lab || line.labourer_id, defaultActive);
       if (active) {
         activeLines.push(line);
       } else {

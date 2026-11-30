@@ -112,7 +112,7 @@ export default function LabourHisaab() {
       const byContractor = (q) => (contractorId === 'ALL' ? q : q.eq('contractor_id', contractorId));
       const [contractorsRes, labourersRes] = await Promise.all([
         supabase.from('contractors').select('id, name, is_active').order('name'),
-        supabase.from('labourers').select('id, contractor_id, local_id, name, active_status'),
+        supabase.from('labourers').select('id, contractor_id, local_id, name, active_status, join_date'),
       ]);
       if (contractorsRes.error) throw contractorsRes.error;
       if (labourersRes.error) throw labourersRes.error;
@@ -170,8 +170,21 @@ export default function LabourHisaab() {
             .gte('work_date', fromDate).lte('work_date', toDate)
         );
         if (dbStatuses && Array.isArray(dbStatuses)) {
+          const rawLabList = labourersRes.data || [];
+          const labMap = new Map();
+          rawLabList.forEach(l => {
+            if (l.id) labMap.set(String(l.id), l);
+            if (l.local_id) labMap.set(String(l.local_id), l);
+          });
           dbStatuses.forEach(s => {
-            dbStatusMap[makeDayStatusKey(s.contractor_id, s.work_date, s.labourer_id)] = !!s.is_active;
+            const isAct = !!s.is_active;
+            const lObj = labMap.get(String(s.labourer_id));
+            dbStatusMap[makeDayStatusKey(s.contractor_id, s.work_date, s.labourer_id)] = isAct;
+            dbStatusMap[makeDayStatusKey('ALL', s.work_date, s.labourer_id)] = isAct;
+            if (lObj?.local_id) {
+              dbStatusMap[makeDayStatusKey(s.contractor_id, s.work_date, lObj.local_id)] = isAct;
+              dbStatusMap[makeDayStatusKey('ALL', s.work_date, lObj.local_id)] = isAct;
+            }
           });
         }
       } catch (stErr) {
