@@ -2338,28 +2338,6 @@ export default function LabourHisaab() {
                   </div>
                 )}
               </div>
-                                    localId: selectedLabourer.localId,
-                                    contractorId: w.contractorId || selectedLabourer.contractorId,
-                                    workDate: w.date,
-                                    amount: w.allocatedAmount,
-                                    isActive: isDayActive
-                                  },
-                                  w.date,
-                                  w.contractorId || selectedLabourer.contractorId
-                                )}
-                                style={{ padding: '0.15rem 0.5rem', fontSize: '0.72rem', display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                                title="Edit day-wise status"
-                              >
-                                <Pencil size={11} /> Edit
-                              </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                )}
-              </div>
 
               {/* Payments & Deductions split */}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
