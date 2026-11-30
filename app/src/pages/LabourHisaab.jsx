@@ -182,8 +182,9 @@ export default function LabourHisaab() {
       saveDayStatusToStorage(activeStatusMap);
       setDayStatusMap(activeStatusMap);
 
+      const rawLabourers = labourersRes.data || [];
       // Re-allocate daily work lines according to day-wise active status
-      const redistributedLines = redistributeAllLines(entries, lines, activeStatusMap);
+      const redistributedLines = redistributeAllLines(entries, lines, activeStatusMap, rawLabourers);
 
       let approved;
       if (statusFromDb) {
@@ -193,7 +194,7 @@ export default function LabourHisaab() {
             .select('allocation_id, work_entry_id, contractor_id, work_date, labourer_id, labourer_name, allocated_amount')
             .gte('work_date', fromDate).lte('work_date', toDate)).order('work_date', { ascending: false }).order('allocation_id')),
         ]);
-        const redistributedALines = redistributeAllLines(aEntries, aLines, activeStatusMap);
+        const redistributedALines = redistributeAllLines(aEntries, aLines, activeStatusMap, rawLabourers);
         approved = { entries: aEntries, lines: redistributedALines };
       } else {
         approved = approvedOnly({ entries, lines: redistributedLines });
@@ -249,7 +250,14 @@ export default function LabourHisaab() {
   const ccMetrics = useMemo(() => commandCenterMetrics({ entries: data.entries, lines: data.lines, payments: data.payments, deductions: data.deductions }), [data]);
   const reconPanel = useMemo(() => reconciliationPanelData({ entries: data.entries, lines: data.lines, payments: data.payments, deductions: data.deductions }), [data]);
   const groupedDays = useMemo(() => groupedDailyEntries({ entries: data.entries, lines: data.lines, contractorsById, labourersById }), [data, contractorsById, labourersById]);
-  const detailedLabourers = useMemo(() => detailedLabourerLedger({ lines: data.lines, payments: data.payments, deductions: data.deductions, entries: data.entries, labourersById }), [data, labourersById]);
+  const detailedLabourers = useMemo(() => detailedLabourerLedger({
+    lines: data.lines,
+    payments: data.payments,
+    deductions: data.deductions,
+    entries: data.entries,
+    labourersById,
+    dayStatusMap,
+  }), [data, labourersById, dayStatusMap]);
   const contractorSummaries = useMemo(() => contractorSettlementSummaries({
     contractors: data.contractors,
     entries: data.entries,
@@ -400,8 +408,8 @@ export default function LabourHisaab() {
     saveDayStatusToStorage(updatedStatusMap);
     setDayStatusMap(updatedStatusMap);
 
-    const updatedLines = redistributeAllLines(data.entries, data.lines, updatedStatusMap);
-    const updatedApprovedLines = data.approved ? redistributeAllLines(data.approved.entries, data.approved.lines, updatedStatusMap) : [];
+    const updatedLines = redistributeAllLines(data.entries, data.lines, updatedStatusMap, data.labourers);
+    const updatedApprovedLines = data.approved ? redistributeAllLines(data.approved.entries, data.approved.lines, updatedStatusMap, data.labourers) : [];
     setData(prev => ({
       ...prev,
       lines: updatedLines,
@@ -1653,7 +1661,7 @@ export default function LabourHisaab() {
                                   ) : null}
                                 </div>
                               </td>
-                              <td style={tdNum}>{l.approvedDays}</td>
+                              <td style={tdNum}>{l.days ?? l.approvedDays}</td>
                               <td style={{ ...tdNum, color: '#0F766E', fontWeight: 600 }}>{formatInr(l.approvedEarned)}</td>
                               <td style={{ ...tdNum, color: '#B45309' }}>
                                 {l.pendingEarned > 0 ? formatInr(l.pendingEarned) : '—'}
@@ -2273,6 +2281,86 @@ export default function LabourHisaab() {
                 )}
               </div>
 
+              {/* SECTION: DAY-WISE WORK & EARNINGS DETAILS (LH-CRM-MOBILE-RECONCILIATION-13) */}
+              <div style={{ marginBottom: '1.25rem' }}>
+                <h4 style={{ fontSize: '0.95rem', fontWeight: 700, color: '#1E293B', marginBottom: '0.5rem', display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <Calendar size={16} color="#0F766E" /> Day-Wise Work & Earnings Details (दैनिक कार्य व मजदूरी विवरण)
+                </h4>
+                {(!selectedLabourer.dayWiseDetails || selectedLabourer.dayWiseDetails.length === 0) ? (
+                  <div className="text-muted" style={{ fontSize: '0.8rem' }}>No day-wise work records found for this period.</div>
+                ) : (
+                  <div style={{ overflowX: 'auto', border: '1px solid #E2E8F0', borderRadius: '6px' }}>
+                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.8rem' }}>
+                      <thead style={{ backgroundColor: '#F8FAFC' }}>
+                        <tr>
+                          <th style={th}>Date</th>
+                          <th style={th}>Day</th>
+                          <th style={{ ...th, textAlign: 'right' }}>Active Labour Count</th>
+                          <th style={{ ...th, textAlign: 'right' }}>Daily Total Wages</th>
+                          <th style={{ ...th, textAlign: 'right' }}>Labourer's Share</th>
+                          <th style={th}>Work Reference</th>
+                          <th style={{ ...th, textAlign: 'center' }}>Status</th>
+                          <th style={{ ...th, textAlign: 'right' }}>Deduction</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {selectedLabourer.dayWiseDetails.map((dayRow, idx) => (
+                          <tr key={idx} style={{ borderBottom: '1px solid #F1F5F9' }}>
+                            <td style={{ ...td, fontWeight: 600 }}>{dayRow.date}</td>
+                            <td style={{ ...td, color: '#64748B' }}>{dayRow.day}</td>
+                            <td style={{ ...tdNum, fontWeight: 600 }}>{dayRow.activeLabourCount}</td>
+                            <td style={tdNum}>{formatInr(dayRow.dailyTotalWages)}</td>
+                            <td style={{ ...tdNum, fontWeight: 700, color: dayRow.labourerShare > 0 ? '#0F766E' : '#94A3B8' }}>
+                              {formatInr(dayRow.labourerShare)}
+                            </td>
+                            <td style={{ ...td, fontSize: '0.75rem', color: '#475569' }}>
+                              {dayRow.workType || dayRow.workEntryId || '—'}
+                            </td>
+                            <td style={{ ...td, textAlign: 'center' }}>
+                              <span style={{
+                                fontSize: '0.7rem',
+                                fontWeight: 600,
+                                color: dayRow.status === 'Approved' ? '#047857' : '#B45309',
+                                backgroundColor: dayRow.status === 'Approved' ? '#ECFDF5' : '#FFFBEB',
+                                padding: '1px 6px',
+                                borderRadius: 4,
+                              }}>
+                                {dayRow.status || 'Pending'}
+                              </span>
+                            </td>
+                            <td style={{ ...tdNum, color: dayRow.deduction > 0 ? '#DC2626' : '#94A3B8' }}>
+                              {dayRow.deduction > 0 ? formatInr(dayRow.deduction) : '—'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+                                    localId: selectedLabourer.localId,
+                                    contractorId: w.contractorId || selectedLabourer.contractorId,
+                                    workDate: w.date,
+                                    amount: w.allocatedAmount,
+                                    isActive: isDayActive
+                                  },
+                                  w.date,
+                                  w.contractorId || selectedLabourer.contractorId
+                                )}
+                                style={{ padding: '0.15rem 0.5rem', fontSize: '0.72rem', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                                title="Edit day-wise status"
+                              >
+                                <Pencil size={11} /> Edit
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
               {/* Payments & Deductions split */}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
                 <div>
@@ -2329,6 +2417,63 @@ export default function LabourHisaab() {
                       </tbody>
                     </table>
                   )}
+                </div>
+              </div>
+
+              {/* SECTION: PERIOD RECONCILIATION (LH-CRM-MOBILE-RECONCILIATION-13) */}
+              <div style={{ marginTop: '1.25rem', padding: '1rem', backgroundColor: '#F8FAFC', borderRadius: '8px', border: '1px solid #E2E8F0' }}>
+                <h4 style={{ fontSize: '0.92rem', fontWeight: 700, color: '#1E293B', marginBottom: '0.75rem', display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <Scale size={16} color="#0F766E" /> Period Reconciliation (अवधि समाधान व कुल हिसाब)
+                </h4>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '0.6rem' }}>
+                  <div style={{ padding: '0.5rem', backgroundColor: '#FFFFFF', borderRadius: '5px', border: '1px solid #E2E8F0' }}>
+                    <div style={{ fontSize: '0.7rem', color: '#64748B' }}>Eligible Working Days</div>
+                    <div style={{ fontSize: '1rem', fontWeight: 700, color: '#1E293B' }}>
+                      {selectedLabourer.periodReconciliation?.totalEligibleWorkingDays ?? selectedLabourer.days ?? selectedLabourer.approvedDays} दिन
+                    </div>
+                  </div>
+                  <div style={{ padding: '0.5rem', backgroundColor: '#FFFFFF', borderRadius: '5px', border: '1px solid #E2E8F0' }}>
+                    <div style={{ fontSize: '0.7rem', color: '#64748B' }}>Daily Total Wages</div>
+                    <div style={{ fontSize: '1rem', fontWeight: 700, color: '#1E293B' }}>
+                      {formatInr(selectedLabourer.periodReconciliation?.totalDailyWages ?? 0)}
+                    </div>
+                  </div>
+                  <div style={{ padding: '0.5rem', backgroundColor: '#FFFFFF', borderRadius: '5px', border: '1px solid #E2E8F0' }}>
+                    <div style={{ fontSize: '0.7rem', color: '#64748B' }}>Total Individual Earned</div>
+                    <div style={{ fontSize: '1rem', fontWeight: 700, color: '#0F766E' }}>
+                      {formatInr(selectedLabourer.totalEarned)}
+                    </div>
+                  </div>
+                  <div style={{ padding: '0.5rem', backgroundColor: '#FFFFFF', borderRadius: '5px', border: '1px solid #E2E8F0' }}>
+                    <div style={{ fontSize: '0.7rem', color: '#64748B' }}>Approved Earned</div>
+                    <div style={{ fontSize: '1rem', fontWeight: 700, color: '#047857' }}>
+                      {formatInr(selectedLabourer.approvedEarned)}
+                    </div>
+                  </div>
+                  <div style={{ padding: '0.5rem', backgroundColor: '#FFFFFF', borderRadius: '5px', border: '1px solid #E2E8F0' }}>
+                    <div style={{ fontSize: '0.7rem', color: '#64748B' }}>Pending Earned</div>
+                    <div style={{ fontSize: '1rem', fontWeight: 700, color: '#B45309' }}>
+                      {formatInr(selectedLabourer.pendingEarned)}
+                    </div>
+                  </div>
+                  <div style={{ padding: '0.5rem', backgroundColor: '#FFFFFF', borderRadius: '5px', border: '1px solid #E2E8F0' }}>
+                    <div style={{ fontSize: '0.7rem', color: '#64748B' }}>Payments Received</div>
+                    <div style={{ fontSize: '1rem', fontWeight: 700, color: '#4338CA' }}>
+                      {formatInr(selectedLabourer.paid)}
+                    </div>
+                  </div>
+                  <div style={{ padding: '0.5rem', backgroundColor: '#FFFFFF', borderRadius: '5px', border: '1px solid #E2E8F0' }}>
+                    <div style={{ fontSize: '0.7rem', color: '#64748B' }}>Total Deductions</div>
+                    <div style={{ fontSize: '1rem', fontWeight: 700, color: '#475569' }}>
+                      {formatInr(selectedLabourer.deducted)}
+                    </div>
+                  </div>
+                  <div style={{ padding: '0.5rem', backgroundColor: selectedLabourer.payableBalance >= 0 ? '#ECFDF5' : '#FEF2F2', borderRadius: '5px', border: `1px solid ${selectedLabourer.payableBalance >= 0 ? '#A7F3D0' : '#FECACA'}` }}>
+                    <div style={{ fontSize: '0.7rem', color: selectedLabourer.payableBalance >= 0 ? '#047857' : '#DC2626' }}>Final Outstanding Balance</div>
+                    <div style={{ fontSize: '1.05rem', fontWeight: 800, color: selectedLabourer.payableBalance >= 0 ? '#047857' : '#DC2626' }}>
+                      {formatInr(selectedLabourer.payableBalance)}
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>

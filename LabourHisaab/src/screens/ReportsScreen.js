@@ -213,7 +213,8 @@ export default function ReportsScreen({ navigation }) {
       return {
         ...daily,
         periodLabel: `आज (${selectedDate})`,
-        totalLabourers: (daily.individualSummaries || []).length,
+        totalLabourers: daily.totalLabourers ?? (daily.individualSummaries || []).length,
+        totalLabourDays: daily.totalLabourDays ?? daily.totalLabourers ?? 0,
         labourersWorked: daily.labourersWorked ?? (daily.individualSummaries || []).filter(l => (l.totalLabourEarned || 0) > 0).length,
         totalWorkingDays: daily.workingDays ?? 0,
       };
@@ -241,7 +242,8 @@ export default function ReportsScreen({ navigation }) {
           : `इस सप्ताह (${startStr} से ${endStr})`,
         startDate: startStr,
         endDate: endStr,
-        totalLabourers: (weekly.individualSummaries || []).length,
+        totalLabourers: weekly.totalLabourers ?? (weekly.individualSummaries || []).length,
+        totalLabourDays: weekly.totalLabourDays ?? 0,
         labourersWorked: weekly.labourersWorked ?? (weekly.individualSummaries || []).filter(l => (l.totalLabourEarned || 0) > 0).length,
         totalWorkingDays: weekly.workingDays ?? 0,
       };
@@ -251,7 +253,8 @@ export default function ReportsScreen({ navigation }) {
       return {
         ...monthly,
         periodLabel: currentMonthLabel,
-        totalLabourers: (monthly.individualSummaries || []).length,
+        totalLabourers: monthly.totalLabourers ?? (monthly.individualSummaries || []).length,
+        totalLabourDays: monthly.totalLabourDays ?? 0,
         labourersWorked: monthly.labourersWorked ?? (monthly.individualSummaries || []).filter(l => (l.totalLabourEarned || 0) > 0).length,
         totalWorkingDays: monthly.totalWorkingDays ?? 0,
       };
@@ -719,15 +722,24 @@ export default function ReportsScreen({ navigation }) {
 
         {/* 5. 4 KPI SUMMARY CARDS (2x2 Grid) - Matches Screen 4 Specification */}
         <View style={styles.kpiGrid}>
-          {/* Card 1: कुल मजदूर */}
+          {/* Card 1: सक्रिय मजदूर */}
           <View style={styles.kpiBox}>
             <View style={styles.kpiTopRow}>
               <View style={[styles.kpiIconWrap, { backgroundColor: '#E8F5EC' }]}>
                 <Users size={18} color="#137A38" />
               </View>
-              <Text style={styles.kpiBoxLabel}>कुल मजदूर</Text>
+              <Text style={styles.kpiBoxLabel}>
+                {periodType === 'daily'
+                  ? 'सक्रिय मजदूर'
+                  : periodType === 'weekly'
+                  ? 'सप्ताह में सक्रिय मजदूर'
+                  : 'महीने में सक्रिय मजदूर'}
+              </Text>
             </View>
             <Text style={styles.kpiBoxValue}>{reportData.totalLabourers ?? reportData.individualSummaries?.length ?? 0}</Text>
+            {periodType !== 'daily' && (
+              <Text style={styles.kpiSubText}>मानव-दिवस: {reportData.totalLabourDays ?? 0}</Text>
+            )}
           </View>
 
           {/* Card 2: कुल कार्य दिवस */}
@@ -814,7 +826,10 @@ export default function ReportsScreen({ navigation }) {
                   activeOpacity={0.7}
                 >
                   <Text style={[styles.tdText, { width: 26, color: '#64748B' }]}>{index + 1}</Text>
-                  <Text style={[styles.tdText, { flex: 1.1, fontWeight: '800' }]}>{lab.labourerName}</Text>
+                  <View style={{ flex: 1.1 }}>
+                    <Text style={[styles.tdText, { fontWeight: '800' }]}>{lab.labourerName}</Text>
+                    <Text style={{ fontSize: 10, color: '#64748B', fontWeight: '600' }}>{lab.days ?? lab.workingDays ?? 0} दिन</Text>
+                  </View>
                   <Text style={[styles.tdText, { width: 75, textAlign: 'right' }]}>
                     ₹ {(lab.totalLabourEarned || 0).toLocaleString('en-IN')}
                   </Text>
@@ -2125,6 +2140,12 @@ const styles = StyleSheet.create({
     fontSize: 18,
     fontWeight: '900',
     color: '#0F172A',
+  },
+  kpiSubText: {
+    fontSize: 11,
+    color: '#64748B',
+    marginTop: 2,
+    fontWeight: '600',
   },
   tableCard: {
     backgroundColor: '#FFFFFF',

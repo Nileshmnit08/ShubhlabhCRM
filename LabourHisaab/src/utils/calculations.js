@@ -196,6 +196,11 @@ export function isLabourerActiveOnDay(dayStatusMap = {}, contractorId, workDate,
   if (dayStatusMap[wildcardKey] !== undefined) {
     return Boolean(dayStatusMap[wildcardKey]);
   }
+  const d = String(workDate || '').slice(0, 10);
+  const shortKey = `${d}_${labourerId}`;
+  if (dayStatusMap[shortKey] !== undefined) {
+    return Boolean(dayStatusMap[shortKey]);
+  }
   return defaultActive;
 }
 
@@ -203,15 +208,16 @@ export function isLabourerActiveOnDay(dayStatusMap = {}, contractorId, workDate,
  * Distributes an entry's total amount among participating active labourers with exact penny rounding.
  * Inactive labourers receive ₹0. If all labourers are inactive, allocates ₹0 without divide-by-zero.
  */
-export function distributeDayWorkAllocation(totalAmount, participatingLabourerIds = [], activeLabourerIds = []) {
+export function distributeDayWorkAllocation(totalAmount, participatingLabourerIds = [], activeLabourerIds = null) {
   const numTotal = Number(totalAmount) || 0;
+  const totalPaise = Math.round(numTotal * 100);
   const participants = [...participatingLabourerIds];
-  const activeSet = new Set(activeLabourerIds);
+  const activeSet = activeLabourerIds ? new Set(activeLabourerIds) : new Set(participatingLabourerIds);
   const activeParticipants = participants.filter(id => activeSet.has(id));
   const inactiveParticipants = participants.filter(id => !activeSet.has(id));
 
-  if (activeParticipants.length === 0) {
-    // All inactive: no division by zero, retain original daily allocation as unallocated
+  if (activeParticipants.length === 0 || totalPaise === 0) {
+    // All inactive or zero amount: no division by zero, all receive 0
     return participants.map(id => ({
       labourerId: id,
       allocatedAmount: 0,
@@ -219,20 +225,16 @@ export function distributeDayWorkAllocation(totalAmount, participatingLabourerId
   }
 
   const count = activeParticipants.length;
-  const baseShare = Math.floor((numTotal / count) * 100) / 100;
-  let distributedSum = 0;
+  const basePaise = Math.floor(totalPaise / count);
+  const remPaise = totalPaise % count;
   const activeAllocations = [];
+  const startIndex = count - remPaise;
 
   for (let i = 0; i < count; i++) {
-    let share = baseShare;
-    if (i === count - 1) {
-      share = Math.round((numTotal - distributedSum) * 100) / 100;
-    } else {
-      distributedSum = Math.round((distributedSum + share) * 100) / 100;
-    }
+    const paiseForLabourer = basePaise + (i >= startIndex ? 1 : 0);
     activeAllocations.push({
       labourerId: activeParticipants[i],
-      allocatedAmount: share,
+      allocatedAmount: Math.round(paiseForLabourer) / 100,
     });
   }
 
@@ -261,16 +263,35 @@ export function redistributeDailyWorkAllocations({
 
   return workEntries.map(entry => {
     if (entry.date !== targetDate) return entry;
+    if (isRollupWorkEntry(entry)) return entry;
     if (contractorId && entry.contractorId && entry.contractorId !== contractorId) return entry;
 
-    const participants = (Array.isArray(entry.participatingLabourerIds) && entry.participatingLabourerIds.length > 0)
-      ? entry.participatingLabourerIds
+    let participants = (Array.isArray(entry.participatingLabourerIds) && entry.participatingLabourerIds.length > 0)
+      ? [...entry.participatingLabourerIds]
       : (Array.isArray(entry.allocations) && entry.allocations.length > 0
           ? entry.allocations.map(a => a.labourerId)
           : labourers.map(l => l.id));
 
+    if (Array.isArray(labourers) && labourers.length > 0) {
+      labourers.forEach(l => {
+        const cId = entry.contractorId || contractorId;
+        if (l.contractorId && cId && l.contractorId !== cId) return;
+        if (l.joinDate && targetDate && l.joinDate > targetDate) return;
+        const isActive = isLabourerActiveOnDay(dayStatusMap, cId, targetDate, l.id, l.isActive ?? true);
+        if (isActive && !participants.includes(l.id)) {
+          participants.push(l.id);
+        }
+      });
+
+      participants = participants.filter(id => {
+        const l = labourers.find(x => x.id === id);
+        return !l || !l.joinDate || l.joinDate <= targetDate;
+      });
+    }
+
     const activeParticipants = participants.filter(id => {
       const lab = labourers.find(l => l.id === id);
+      if (lab && lab.joinDate && targetDate && lab.joinDate > targetDate) return false;
       const defaultActive = lab?.isActive ?? true;
       return isLabourerActiveOnDay(dayStatusMap, entry.contractorId || contractorId, targetDate, id, defaultActive);
     });
@@ -279,9 +300,100 @@ export function redistributeDailyWorkAllocations({
 
     return {
       ...entry,
+      participatingLabourerIds: participants,
       allocations: newAllocations,
     };
   });
+}
+
+/**
+ * LH-HISTORICAL-DAILY-REDISTRIBUTION-AUDIT-12:
+ * Evaluates whether a day's work entries require redistribution among all active labourers.
+ * Returns true if:
+ * 1. Any active labourer on that date is missing or has <= 0 allocated wages while entry has wages.
+ * 2. Any inactive labourer on that date received > 0 allocated wages.
+ * 3. Total allocated amount doesn't match total daily wages.
+ * 4. Active labourers received unequal allocations (differing by more than 1 paisa per work entry).
+ * Always returns false for settled/rollup entries (like October 2026).
+ */
+export function needsDailyRedistribution({
+  entriesOnDate = [],
+  workEntries = null,
+  date,
+  contractorId = null,
+  dayStatusMap = {},
+  labourers = [],
+}) {
+  const entries = (workEntries && workEntries.length > 0) ? workEntries.filter(e => !date || e.date === date) : entriesOnDate;
+  if (!entries || entries.length === 0) return false;
+  if (entries.some(e => isRollupWorkEntry(e))) return false;
+
+  const targetDate = String(date || '').slice(0, 10);
+  const activeLabourers = labourers.filter(l => {
+    const cId = contractorId || l.contractorId;
+    if (l.contractorId && cId && l.contractorId !== cId) return false;
+    if (l.joinDate && targetDate && l.joinDate > targetDate) return false;
+    const defaultActive = l.isActive ?? true;
+    return isLabourerActiveOnDay(dayStatusMap, cId, targetDate, l.id, defaultActive);
+  });
+
+  const activeIds = new Set(activeLabourers.map(l => l.id));
+  const activeCount = activeIds.size;
+  const totalDayAmount = entries.reduce((sum, e) => sum + (Number(e.totalAmount) || 0), 0);
+
+  if (activeCount === 0 || totalDayAmount === 0) {
+    return entries.some(e => {
+      const allocs = Array.isArray(e.allocations) ? e.allocations : [];
+      return allocs.some(a => (Number(a.allocatedAmount) || 0) > 0);
+    });
+  }
+
+  // 1. Check if every entry's sum matches entry totalAmount
+  for (const entry of entries) {
+    const allocs = Array.isArray(entry.allocations) ? entry.allocations : [];
+    if (allocs.length === 0) return true;
+    const entrySum = allocs.reduce((sum, a) => sum + (Number(a.allocatedAmount) || 0), 0);
+    if (Math.abs(entrySum - (Number(entry.totalAmount) || 0)) > 0.05) return true;
+
+    // Check if any inactive labourer received > 0
+    for (const a of allocs) {
+      if (!activeIds.has(a.labourerId) && (Number(a.allocatedAmount) || 0) > 0) {
+        return true;
+      }
+    }
+
+    // Check if every active labourer is present in the allocation
+    if (Number(entry.totalAmount) > 0) {
+      for (const activeId of activeIds) {
+        const a = allocs.find(x => x.labourerId === activeId);
+        if (!a || (Number(a.allocatedAmount) || 0) <= 0) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // 2. Check equality of daily shares across all active labourers
+  const earningsMap = {};
+  for (const activeId of activeIds) {
+    earningsMap[activeId] = 0;
+  }
+  for (const entry of entriesOnDate) {
+    for (const a of (entry.allocations || [])) {
+      if (activeIds.has(a.labourerId)) {
+        earningsMap[a.labourerId] = (earningsMap[a.labourerId] || 0) + (Number(a.allocatedAmount) || 0);
+      }
+    }
+  }
+  const earnings = Object.values(earningsMap);
+  const minEarned = Math.min(...earnings);
+  const maxEarned = Math.max(...earnings);
+  const maxAllowedDiff = entriesOnDate.length * 0.01 + 0.005;
+  if ((maxEarned - minEarned) > maxAllowedDiff) {
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -348,16 +460,17 @@ export function calculateDailyMetrics({
   const dayPayments = payments.filter(p => p.date === date);
   const dayExpenses = serviceExpenses.filter(e => e.date === date);
 
-  const activeLabourers = labourers.filter(l =>
-    isLabourerActiveOnDay(dayStatusMap, l.contractorId || contractorId, date, l.id, l.isActive ?? true)
-  );
-  const inactiveLabourers = labourers.filter(l =>
-    !isLabourerActiveOnDay(dayStatusMap, l.contractorId || contractorId, date, l.id, l.isActive ?? true)
-  );
+  const activeLabourers = labourers.filter(l => {
+    if (l.joinDate && date && l.joinDate > date) return false;
+    return isLabourerActiveOnDay(dayStatusMap, l.contractorId || contractorId, date, l.id, l.isActive ?? true);
+  });
+  const inactiveLabourers = labourers.filter(l => {
+    if (l.joinDate && date && l.joinDate > date) return false;
+    return !isLabourerActiveOnDay(dayStatusMap, l.contractorId || contractorId, date, l.id, l.isActive ?? true);
+  });
 
   const totalDayWorkAmount = dayWork.reduce((sum, e) => sum + (Number(e.totalAmount) || 0), 0);
-  const hasDayStatus = dayStatusMap && Object.keys(dayStatusMap).length > 0;
-  const allInactive = hasDayStatus && labourers.length > 0 && activeLabourers.length === 0;
+  const allInactive = labourers.length > 0 && activeLabourers.length === 0;
 
   let todayLabourEarned = 0;
   let unallocatedAmount = 0;
@@ -477,6 +590,15 @@ export function calculateDailyMetrics({
 }
 
 /**
+ * Checks if a work entry is approved (matches CRM approval status).
+ */
+export function isEntryApproved(entry) {
+  const status = entry?.approval_status || entry?.approvalStatus || entry?.status;
+  if (!status) return true;
+  return String(status).toLowerCase() === 'approved';
+}
+
+/**
  * Computes individual labourer monthly statement.
  * Formula:
  * Remaining balance = Total labour earned − Total payments − Allocated service deductions
@@ -505,38 +627,139 @@ export function calculateLabourerStatement({
     ? serviceExpenses
     : serviceExpenses.filter(e => (e.date || '').startsWith(yearMonth));
 
+  // Pre-calculate daily total wages and active labourer count per date in period
+  const daySummaryMap = new Map();
+  monthWork.forEach(entry => {
+    const d = entry.date;
+    if (!d) return;
+    if (!daySummaryMap.has(d)) {
+      daySummaryMap.set(d, {
+        date: d,
+        totalWages: 0,
+        entries: [],
+        activeLabourers: new Set(),
+      });
+    }
+    const ds = daySummaryMap.get(d);
+    ds.totalWages += (Number(entry.totalAmount) || 0);
+    ds.entries.push(entry);
+
+    if (Array.isArray(entry.allocations) && entry.allocations.length > 0) {
+      entry.allocations.forEach(a => {
+        if ((Number(a.allocatedAmount) || 0) > 0) {
+          ds.activeLabourers.add(a.labourerId);
+        }
+      });
+    } else if (Array.isArray(entry.participatingLabourerIds) && entry.participatingLabourerIds.length > 0) {
+      entry.participatingLabourerIds.forEach(id => ds.activeLabourers.add(id));
+    }
+  });
+
+  daySummaryMap.forEach((ds, d) => {
+    if (Array.isArray(labourers) && labourers.length > 0) {
+      labourers.forEach(l => {
+        if (l.joinDate && d && l.joinDate > d) return;
+        const isActive = isLabourerActiveOnDay(dayStatusMap, l.contractorId || contractorId, d, l.id, l.isActive ?? true);
+        if (isActive) {
+          ds.activeLabourers.add(l.id);
+        }
+      });
+    }
+  });
+
   // Determine working days, weight, bags, and earned amount strictly from valid work entries
   const workingDaysSet = new Set();
+  const approvedWorkingDaysSet = new Set();
+  const pendingWorkingDaysSet = new Set();
   let rollupWorkingDays = 0;
   let totalLabourEarned = 0;
+  let approvedEarned = 0;
+  let pendingEarned = 0;
   let totalWeightProcessedKg = 0;
   let totalWorkBags = 0;
   let totalWorkBatches = 0;
 
+  const dayLabourerMap = new Map();
+
   monthWork.forEach(entry => {
-    const participants = entry.participatingLabourerIds || [];
-    const isParticipant = participants.length === 0 || participants.includes(labourerId);
+    const explicitAlloc = (entry.allocations || []).find(a => a.labourerId === labourerId);
+    let participants = (Array.isArray(entry.participatingLabourerIds) && entry.participatingLabourerIds.length > 0)
+      ? entry.participatingLabourerIds
+      : (Array.isArray(entry.allocations) && entry.allocations.length > 0
+          ? entry.allocations.map(a => a.labourerId)
+          : (Array.isArray(labourers) && labourers.length > 0 ? labourers.map(l => l.id) : []));
+    const isParticipant = explicitAlloc || participants.length === 0 || participants.includes(labourerId);
 
     if (isParticipant) {
-      if (entry.workingDays) {
-        rollupWorkingDays += (Number(entry.workingDays) || 0);
-      } else if (entry.date) {
-        workingDaysSet.add(entry.date);
-      }
-
-      // Check if entry has explicit allocations array stored
-      const explicitAlloc = (entry.allocations || []).find(a => a.labourerId === labourerId);
-      if (explicitAlloc) {
-        totalLabourEarned += (Number(explicitAlloc.allocatedAmount) || 0);
+      let earnedForThisEntry = 0;
+      if (labourer.joinDate && entry.date && labourer.joinDate > entry.date) {
+        earnedForThisEntry = 0;
+      } else if (explicitAlloc) {
+        earnedForThisEntry = (Number(explicitAlloc.allocatedAmount) || 0);
+      } else if (Array.isArray(entry.allocations) && entry.allocations.length > 0) {
+        // Entry has explicit allocations and this labourer was not allocated
+        earnedForThisEntry = 0;
       } else {
         const shareCount = participants.length > 0 ? participants.length : 1;
-        const shareAmount = (Number(entry.totalAmount) || 0) / shareCount;
-        totalLabourEarned += shareAmount;
+        earnedForThisEntry = (Number(entry.totalAmount) || 0) / shareCount;
+      }
+      totalLabourEarned += earnedForThisEntry;
+
+      const isApprv = isEntryApproved(entry);
+      if (isApprv) {
+        approvedEarned += earnedForThisEntry;
+      } else {
+        pendingEarned += earnedForThisEntry;
+      }
+
+      if (earnedForThisEntry > 0) {
+        if (entry.workingDays) {
+          rollupWorkingDays += (Number(entry.workingDays) || 0);
+        } else if (entry.date) {
+          workingDaysSet.add(entry.date);
+          if (isApprv) approvedWorkingDaysSet.add(entry.date);
+          else pendingWorkingDaysSet.add(entry.date);
+        }
       }
 
       totalWeightProcessedKg += (Number(entry.totalWeightKg || entry.totalKg) || 0);
       totalWorkBags += (Number(entry.totalBags) || 0);
       totalWorkBatches += (Number(entry.totalBatches) || 0);
+
+      // Day-wise tracking for this labourer
+      const d = entry.date;
+      if (d) {
+        if (!dayLabourerMap.has(d)) {
+          const ds = daySummaryMap.get(d) || { totalWages: 0, activeLabourers: new Set() };
+          const dObj = new Date(d + 'T12:00:00Z');
+          const dayName = isNaN(dObj.getTime())
+            ? ''
+            : ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][dObj.getUTCDay()];
+          const hindiDayName = isNaN(dObj.getTime())
+            ? ''
+            : ['रविवार', 'सोमवार', 'मंगलवार', 'बुधवार', 'गुरुवार', 'शुक्रवार', 'शनिवार'][dObj.getUTCDay()];
+
+          const dayDeduction = monthExpenses
+            .filter(exp => exp.date === d)
+            .reduce((sum, exp) => sum + calculateExpenseDeductionForLabourer(exp, labourerId), 0);
+
+          dayLabourerMap.set(d, {
+            date: d,
+            day: dayName,
+            dayHindi: hindiDayName,
+            activeLabourCount: ds.activeLabourers.size || (earnedForThisEntry > 0 ? 1 : 0),
+            dailyTotalWages: Math.round(ds.totalWages * 100) / 100,
+            labourerShare: 0,
+            status: isApprv ? 'Approved' : 'Pending',
+            workType: entry.categoryName || entry.workType || 'उत्पादन',
+            workEntryId: entry.id,
+            deduction: Math.round(dayDeduction * 100) / 100,
+          });
+        }
+        const item = dayLabourerMap.get(d);
+        item.labourerShare = Math.round((item.labourerShare + earnedForThisEntry) * 100) / 100;
+        if (!isApprv) item.status = 'Pending';
+      }
     }
   });
 
@@ -572,24 +795,53 @@ export function calculateLabourerStatement({
     (totalLabourEarned - totalAmountPaid - totalAllocatedServiceExpenses) * 100
   ) / 100;
 
+  const dayWiseDetails = [...dayLabourerMap.values()].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  const totalDailyWagesAcrossPeriod = dayWiseDetails
+    .filter(d => d.labourerShare > 0)
+    .reduce((sum, d) => sum + d.dailyTotalWages, 0);
+
+  const periodReconciliation = {
+    totalEligibleWorkingDays: workingDaysCount,
+    totalDailyWages: Math.round(totalDailyWagesAcrossPeriod * 100) / 100,
+    totalIndividualEarnings: Math.round(totalLabourEarned * 100) / 100,
+    totalApprovedEarnings: Math.round(approvedEarned * 100) / 100,
+    totalPendingEarnings: Math.round(pendingEarned * 100) / 100,
+    totalPaymentsReceived: Math.round(totalAmountPaid * 100) / 100,
+    totalDeductions: Math.round(totalAllocatedServiceExpenses * 100) / 100,
+    finalOutstandingBalance: remainingBalance,
+  };
+
   return {
     labourerId: labourer.id,
     labourerName: labourer.name,
     labourerPhone: labourer.phone || '',
     yearMonth,
+    days: workingDaysCount,
     workingDays: workingDaysCount,
+    approvedDays: approvedWorkingDaysSet.size,
+    pendingDays: pendingWorkingDaysSet.size,
     totalWeightProcessedKg: Math.round(totalWeightProcessedKg * 100) / 100,
     totalWorkBags,
     totalWorkBatches,
     totalLabourEarned: Math.round(totalLabourEarned * 100) / 100,
+    totalEarned: Math.round(totalLabourEarned * 100) / 100,
+    approvedEarned: Math.round(approvedEarned * 100) / 100,
+    pendingEarned: Math.round(pendingEarned * 100) / 100,
     totalAmountPaid: Math.round(totalAmountPaid * 100) / 100,
+    paid: Math.round(totalAmountPaid * 100) / 100,
     totalAllocatedServiceExpenses: Math.round(totalAllocatedServiceExpenses * 100) / 100,
+    deductions: Math.round(totalAllocatedServiceExpenses * 100) / 100,
+    deducted: Math.round(totalAllocatedServiceExpenses * 100) / 100,
     totalAllocatedFoodExpenses: Math.round(totalAllocatedFoodExpenses * 100) / 100,
     totalOtherAllocatedExpenses: Math.round(totalOtherAllocatedExpenses * 100) / 100,
     contractorBorneExpenses: Math.round(contractorBorneExpenses * 100) / 100,
     remainingBalance,
+    payableBalance: remainingBalance,
+    approvedPayableBalance: Math.round((approvedEarned - totalAmountPaid - totalAllocatedServiceExpenses) * 100) / 100,
     payments: monthPayments,
     workEntries: monthWork,
+    dayWiseDetails,
+    periodReconciliation,
   };
 }
 
@@ -629,6 +881,9 @@ export function calculatePeriodReport({
   payments = [],
   serviceExpenses = [],
   labourers = [],
+  dayStatusMap = {},
+  contractorId = null,
+  autoRedistribute = false,
 }) {
   const ref = new Date(referenceDate || '2026-11-03');
   const year = ref.getFullYear();
@@ -707,12 +962,56 @@ export function calculatePeriodReport({
   });
   const workingDays = Math.max(workingDaysSet.size, rollupWorkingDays);
 
+  // In daily reports, if an entry's allocations are unallocated or missing, or if autoRedistribute
+  // is requested, ensure equal distribution among eligible active labourers (LH-EQUAL-DISTRIBUTION-CRITICAL-FIX-11).
+  let effectiveWork = filteredWork;
+  if (filterType === 'daily' && referenceDate && filteredWork.length > 0 && labourers.length > 0) {
+    const hasUnallocatedActive = filteredWork.some(entry => {
+      if (isRollupWorkEntry(entry)) return false;
+      const allocs = Array.isArray(entry.allocations) ? entry.allocations : [];
+      const totalAllocated = allocs.reduce((sum, a) => sum + (Number(a.allocatedAmount) || 0), 0);
+      if (totalAllocated === 0 || Math.abs(totalAllocated - (Number(entry.totalAmount) || 0)) > 0.05) {
+        return true;
+      }
+      if (autoRedistribute === true) {
+        return true;
+      }
+      if (entry.equalDistributionRequired === true) {
+        return true;
+      }
+      return false;
+    });
+
+    if (hasUnallocatedActive) {
+      effectiveWork = redistributeDailyWorkAllocations({
+        workEntries: filteredWork,
+        date: referenceDate,
+        contractorId,
+        dayStatusMap,
+        labourers,
+      });
+    }
+  } else if (autoRedistribute === true && filteredWork.length > 0 && labourers.length > 0) {
+    const datesInPeriod = [...new Set(filteredWork.map(e => e.date).filter(Boolean))];
+    let redistributedList = [...filteredWork];
+    for (const d of datesInPeriod) {
+      redistributedList = redistributeDailyWorkAllocations({
+        workEntries: redistributedList,
+        date: d,
+        contractorId,
+        dayStatusMap,
+        labourers,
+      });
+    }
+    effectiveWork = redistributedList;
+  }
+
   // Individual summaries using pre-filtered period records
   const individualSummaries = labourers.map(lab => {
     const labStatement = calculateLabourerStatement({
       labourerId: lab.id,
       yearMonth,
-      workEntries: filteredWork,
+      workEntries: effectiveWork,
       payments: filteredPayments,
       serviceExpenses: filteredExpenses,
       labourers,
@@ -725,6 +1024,52 @@ export function calculatePeriodReport({
   });
 
   const labourersWorked = individualSummaries.filter(l => (l.totalLabourEarned || 0) > 0).length;
+
+  // Active labour count and labour-days calculation based on date-specific eligibility (LH-REPORT-LABOUR-COUNT-FIX-10)
+  let totalLabourers = 0;
+  let totalLabourDays = 0;
+
+  if (filterType === 'daily') {
+    const dailyActiveLabourers = labourers.filter(l => {
+      const matchesContractor = !contractorId || !l.contractorId || l.contractorId === contractorId;
+      if (!matchesContractor) return false;
+      if (l.joinDate && referenceDate && l.joinDate > referenceDate) return false;
+      const baseStatus = l.isActive !== undefined ? Boolean(l.isActive) : true;
+      return isLabourerActiveOnDay(dayStatusMap, l.contractorId || contractorId, referenceDate, l.id, baseStatus);
+    });
+    totalLabourers = dailyActiveLabourers.length;
+    totalLabourDays = totalLabourers;
+  } else {
+    if (filteredWork.length === 0) {
+      totalLabourers = 0;
+      totalLabourDays = 0;
+    } else {
+      const activeIdsInPeriod = new Set();
+      const processedDates = new Set();
+
+      filteredWork.forEach(entry => {
+        const entryDate = entry.date;
+        const rDays = entry.workingDays ? Number(entry.workingDays) : 1;
+
+        if (entryDate && !processedDates.has(entryDate)) {
+          processedDates.add(entryDate);
+
+          const activeOnDate = labourers.filter(l => {
+            const matchesContractor = !contractorId || !l.contractorId || l.contractorId === contractorId;
+            if (!matchesContractor) return false;
+            if (l.joinDate && entryDate && l.joinDate > entryDate) return false;
+            const baseStatus = l.isActive !== undefined ? Boolean(l.isActive) : true;
+            return isLabourerActiveOnDay(dayStatusMap, l.contractorId || contractorId, entryDate, l.id, baseStatus);
+          });
+
+          activeOnDate.forEach(l => activeIdsInPeriod.add(l.id));
+          totalLabourDays += (activeOnDate.length * (rDays > 0 ? rDays : 1));
+        }
+      });
+
+      totalLabourers = activeIdsInPeriod.size;
+    }
+  }
 
   return {
     filterType,
@@ -742,10 +1087,11 @@ export function calculatePeriodReport({
     totalRemainingBalance,
     workingDays,
     totalWorkingDays: workingDays,
-    totalLabourers: individualSummaries.length,
+    totalLabourers,
+    totalLabourDays,
     labourersWorked,
     individualSummaries,
-    workEntries: filteredWork,
+    workEntries: effectiveWork,
     payments: filteredPayments,
     serviceExpenses: filteredExpenses,
   };

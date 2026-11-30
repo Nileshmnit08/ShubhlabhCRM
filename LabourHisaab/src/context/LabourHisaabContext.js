@@ -26,6 +26,8 @@ import {
   makeDayStatusKey,
   isLabourerActiveOnDay,
   distributeDayWorkAllocation,
+  redistributeDailyWorkAllocations,
+  needsDailyRedistribution,
 } from '../utils/calculations';
 import {
   distributeWorkAllocation,
@@ -109,6 +111,47 @@ export function LabourHisaabProvider({ children }) {
             savedEntries = await repo.upsert({ ...existingOct, ...octEntry });
           }
         }
+        // Historical wage distribution audit & auto-healing (LH-HISTORICAL-DAILY-REDISTRIBUTION-AUDIT-12)
+        // Checks all distinct dates in savedEntries and reconciles allocations in durable storage so
+        // all eligible active labourers on each working date receive their equal share down to exact integer paise.
+        const effectiveLabourers = (savedLabourers && savedLabourers.length > 0) ? savedLabourers : INITIAL_LABOURERS;
+        const currentDayMap = {};
+        (savedDayStatus || []).forEach(item => {
+          if (item && item.id) currentDayMap[item.id] = item.isActive;
+        });
+
+        const distinctDates = [...new Set(savedEntries.map(e => e.date).filter(Boolean))];
+        let entriesHealed = false;
+        let healedEntries = [...savedEntries];
+
+        for (const d of distinctDates) {
+          const dayEntries = healedEntries.filter(e => e.date === d);
+          if (needsDailyRedistribution({
+            entriesOnDate: dayEntries,
+            date: d,
+            contractorId: null,
+            dayStatusMap: currentDayMap,
+            labourers: effectiveLabourers,
+          })) {
+            entriesHealed = true;
+            healedEntries = redistributeDailyWorkAllocations({
+              workEntries: healedEntries,
+              date: d,
+              contractorId: null,
+              dayStatusMap: currentDayMap,
+              labourers: effectiveLabourers,
+            });
+            for (const entry of healedEntries.filter(e => e.date === d)) {
+              await repo.upsert(entry);
+            }
+          }
+        }
+
+        if (entriesHealed) {
+          console.log('[LH-STORAGE] Self-healed historical daily work entries in durable storage');
+          savedEntries = repo.list();
+        }
+
         console.log(`[LH-STORAGE] loaded entries=${savedEntries.length} labourers=${savedLabourers ? savedLabourers.length : 'none'} dayStatus=${savedDayStatus ? savedDayStatus.length : 'none'}`);
         setWorkEntries(savedEntries);
 
@@ -516,35 +559,22 @@ export function LabourHisaabProvider({ children }) {
     setDayStatusList(nextDayStatusList);
     deviceStore.saveList(STORAGE_KEYS.dayStatus, nextDayStatusList).catch(() => {});
 
-    // If active and work entries exist on effectiveDate, redistribute
+    // If active and work entries exist on effectiveDate, redistribute among all active labourers (LH-HISTORICAL-DAILY-REDISTRIBUTION-AUDIT-12)
     if (initialActive) {
       const updatedMap = { ...dayStatusMap, [statusKey]: true };
-      const dayEntries = allWorkEntries.filter(e => e.date === effectiveDate && inScopeNow(e));
+      const redistributedEntries = redistributeDailyWorkAllocations({
+        workEntries: allWorkEntries,
+        date: effectiveDate,
+        contractorId: scope.activeId,
+        dayStatusMap: updatedMap,
+        labourers: nextLabourers,
+      });
+
+      const dayEntries = redistributedEntries.filter(e => e.date === effectiveDate && inScopeNow(e));
       if (dayEntries.length > 0) {
         for (const entry of dayEntries) {
-          const existingParticipants = (Array.isArray(entry.participatingLabourerIds) && entry.participatingLabourerIds.length > 0)
-            ? entry.participatingLabourerIds
-            : (entry.allocations?.map(a => a.labourerId) || labourers.map(l => l.id));
-
-          const participants = existingParticipants.includes(newId)
-            ? existingParticipants
-            : [...existingParticipants, newId];
-
-          const activeParticipants = participants.filter(pId =>
-            isLabourerActiveOnDay(updatedMap, entry.contractorId || scope.activeId, effectiveDate, pId, true)
-          );
-
-          const newAllocations = distributeDayWorkAllocation(entry.totalAmount, participants, activeParticipants);
-
-          const updatedEntry = {
-            ...entry,
-            participatingLabourerIds: participants,
-            allocations: newAllocations,
-            updatedAt: new Date().toISOString(),
-          };
-
-          await repo.upsert(updatedEntry);
-          labourDatabaseService.updateWorkEntry(entry.id, updatedEntry).catch(() => {});
+          await repo.upsert({ ...entry, updatedAt: new Date().toISOString() });
+          labourDatabaseService.updateWorkEntry(entry.id, entry).catch(() => {});
         }
         showSaved(repo.list());
       }
@@ -594,11 +624,18 @@ export function LabourHisaabProvider({ children }) {
 
   const isLabourerActiveOnDate = (labourerId, date = selectedDate) => {
     const lab = allLabourers.find(l => l.id === labourerId);
+    if (lab && lab.joinDate && date && lab.joinDate > date) {
+      return false;
+    }
     const defaultActive = lab?.isActive ?? true;
     return isLabourerActiveOnDay(dayStatusMap, scope.activeId, date, labourerId, defaultActive);
   };
 
   const toggleLabourerStatus = async (id, date = selectedDate) => {
+    const lab = allLabourers.find(l => l.id === id);
+    if (lab && lab.joinDate && date && lab.joinDate > date) {
+      throw new Error(`मजदूर के कार्य प्रारंभ तारीख (${lab.joinDate}) से पहले की तारीख पर स्थिति नहीं बदली जा सकती।`);
+    }
     const currentActive = isLabourerActiveOnDate(id, date);
     const nextActive = !currentActive;
     const statusKey = makeDayStatusKey(scope.activeId, date, id);
@@ -632,7 +669,6 @@ export function LabourHisaabProvider({ children }) {
         });
         if (rpcErr) {
           console.warn('[LH-SUPABASE] lh_set_labourer_day_status RPC error, falling back:', rpcErr);
-          const lab = allLabourers.find(l => l.id === id);
           const labUuid = lab?.serverId || (String(id).includes('-') && String(id).length === 36 ? id : null);
           if (labUuid) {
             await supabase.from('labour_daily_labourer_status').upsert({
@@ -655,30 +691,21 @@ export function LabourHisaabProvider({ children }) {
     // Create updated map for immediate synchronous redistribution
     const updatedMap = { ...dayStatusMap, [statusKey]: nextActive };
 
-    // Redistribute day's work entries
-    const dayEntries = allWorkEntries.filter(e => e.date === date && inScopeNow(e));
+    // Redistribute day's work entries across all active labourers (LH-HISTORICAL-DAILY-REDISTRIBUTION-AUDIT-12)
+    const redistributedEntries = redistributeDailyWorkAllocations({
+      workEntries: allWorkEntries,
+      date,
+      contractorId: scope.activeId,
+      dayStatusMap: updatedMap,
+      labourers: allLabourers,
+    });
+
+    const dayEntries = redistributedEntries.filter(e => e.date === date && inScopeNow(e));
     if (dayEntries.length > 0) {
       for (const entry of dayEntries) {
-        const participants = (Array.isArray(entry.participatingLabourerIds) && entry.participatingLabourerIds.length > 0)
-          ? entry.participatingLabourerIds
-          : (entry.allocations?.map(a => a.labourerId) || labourers.map(l => l.id));
-
-        const activeParticipants = participants.filter(pId =>
-          isLabourerActiveOnDay(updatedMap, entry.contractorId || scope.activeId, date, pId, true)
-        );
-
-        const newAllocations = distributeDayWorkAllocation(entry.totalAmount, participants, activeParticipants);
-
-        const updatedEntry = {
-          ...entry,
-          allocations: newAllocations,
-          updatedAt: new Date().toISOString(),
-        };
-
-        await repo.upsert(updatedEntry);
-        labourDatabaseService.updateWorkEntry(entry.id, updatedEntry).catch(() => {});
+        await repo.upsert({ ...entry, updatedAt: new Date().toISOString() });
+        labourDatabaseService.updateWorkEntry(entry.id, entry).catch(() => {});
       }
-
       showSaved(repo.list());
     }
 
@@ -1037,16 +1064,45 @@ export function LabourHisaabProvider({ children }) {
       (totalLabourEarned - totalPayments - allocatedDeductions) * 100
     ) / 100;
 
+    // Ensure dayWork includes all active labourers in allocations (LH-HISTORICAL-DAILY-REDISTRIBUTION-AUDIT-12)
+    let effectiveDayWork = dayWork;
+    if (date && dayWork.length > 0 && labourers.length > 0) {
+      if (needsDailyRedistribution({
+        entriesOnDate: dayWork,
+        date,
+        contractorId: scope.activeId,
+        dayStatusMap,
+        labourers,
+      })) {
+        effectiveDayWork = redistributeDailyWorkAllocations({
+          workEntries: dayWork,
+          date,
+          contractorId: scope.activeId,
+          dayStatusMap,
+          labourers,
+        });
+      }
+    }
+
     // Build labourer-wise entries for this date
     const labourerLedger = labourers.map(lab => {
       // Labourer earned allocations for this date
       let earned = 0;
-      dayWork.forEach(entry => {
+      effectiveDayWork.forEach(entry => {
+        const explicitAlloc = (entry.allocations || []).find(a => a.labourerId === lab.id);
         const participants = entry.participatingLabourerIds || [];
-        if (participants.includes(lab.id)) {
-          const share = (entry.allocations?.find(a => a.labourerId === lab.id)?.allocatedAmount)
-            || (Number(entry.totalAmount) / (participants.length || 1));
-          earned += share;
+        const isParticipant = explicitAlloc || participants.includes(lab.id);
+        if (isParticipant) {
+          if (lab.joinDate && entry.date && lab.joinDate > entry.date) {
+            earned += 0;
+          } else if (explicitAlloc) {
+            earned += (Number(explicitAlloc.allocatedAmount) || 0);
+          } else if (Array.isArray(entry.allocations) && entry.allocations.length > 0) {
+            earned += 0;
+          } else {
+            const share = Number(entry.totalAmount) / (participants.length || 1);
+            earned += share;
+          }
         }
       });
 
@@ -1125,23 +1181,52 @@ export function LabourHisaabProvider({ children }) {
 
     const totalWorkingDays = Math.max(workingDaysSet.size, rollupWorkingDays);
 
+    // Ensure date-wise allocations in monthWork are reconciled among all active labourers (LH-HISTORICAL-DAILY-REDISTRIBUTION-AUDIT-12)
+    let effectiveMonthWork = monthWork;
+    if (monthWork.length > 0 && targetLabourers.length > 0) {
+      const datesInMonth = [...new Set(monthWork.map(e => e.date).filter(Boolean))];
+      for (const d of datesInMonth) {
+        const dayEntries = effectiveMonthWork.filter(e => e.date === d);
+        if (needsDailyRedistribution({
+          entriesOnDate: dayEntries,
+          date: d,
+          contractorId: scope.activeId,
+          dayStatusMap,
+          labourers: targetLabourers,
+        })) {
+          effectiveMonthWork = redistributeDailyWorkAllocations({
+            workEntries: effectiveMonthWork,
+            date: d,
+            contractorId: scope.activeId,
+            dayStatusMap,
+            labourers: targetLabourers,
+          });
+        }
+      }
+    }
+
     const individualSummaries = targetLabourers.map(lab => {
       const labWorkingDays = new Set();
       let labRollupDays = 0;
 
       // Earned from allocations
       let labEarned = 0;
-      monthWork.forEach(wEntry => {
+      effectiveMonthWork.forEach(wEntry => {
+        const explicitAlloc = (wEntry.allocations || []).find(a => a.labourerId === lab.id);
         const participants = wEntry.participatingLabourerIds || [];
-        if (participants.includes(lab.id)) {
-          if (wEntry.workingDays) {
-            labRollupDays += (Number(wEntry.workingDays) || 0);
-          } else if (wEntry.date) {
-            labWorkingDays.add(wEntry.date);
-          }
-          const share = (wEntry.allocations?.find(a => a.labourerId === lab.id)?.allocatedAmount)
-            || (Number(wEntry.totalAmount) / (participants.length || 1));
+        const isParticipant = explicitAlloc || participants.includes(lab.id);
+        if (isParticipant) {
+          const share = explicitAlloc
+            ? (Number(explicitAlloc.allocatedAmount) || 0)
+            : (Number(wEntry.totalAmount) / (participants.length || 1));
           labEarned += share;
+          if (share > 0) {
+            if (wEntry.workingDays) {
+              labRollupDays += (Number(wEntry.workingDays) || 0);
+            } else if (wEntry.date) {
+              labWorkingDays.add(wEntry.date);
+            }
+          }
         }
       });
 
@@ -1208,10 +1293,41 @@ export function LabourHisaabProvider({ children }) {
 
     const labourersWorked = individualSummaries.filter(l => (l.totalLabourEarned || 0) > 0).length;
 
+    // Calculate unique active labourers and labour-days across working dates in the month
+    let totalLabourers = 0;
+    let totalLabourDays = 0;
+
+    if (monthWork.length > 0) {
+      const activeIdsInMonth = new Set();
+      const processedDates = new Set();
+
+      monthWork.forEach(entry => {
+        const entryDate = entry.date;
+        const rDays = entry.workingDays ? Number(entry.workingDays) : 1;
+
+        if (entryDate && !processedDates.has(entryDate)) {
+          processedDates.add(entryDate);
+
+          const activeOnDate = targetLabourers.filter(l => {
+            if (l.joinDate && entryDate && l.joinDate > entryDate) return false;
+            const baseStatus = l.isActive !== undefined ? Boolean(l.isActive) : true;
+            return isLabourerActiveOnDay(dayStatusMap, l.contractorId || scope.activeId, entryDate, l.id, baseStatus);
+          });
+
+          activeOnDate.forEach(l => activeIdsInMonth.add(l.id));
+          totalLabourDays += (activeOnDate.length * (rDays > 0 ? rDays : 1));
+        }
+      });
+
+      totalLabourers = activeIdsInMonth.size;
+    }
+
     return {
       yearMonth,
       targetLabourerId,
       totalWorkingDays,
+      totalLabourers,
+      totalLabourDays,
       labourersWorked,
       totalWeightProcessedKg: Math.round(overallWeightKg * 100) / 100,
       totalLabourEarned: Math.round(overallEarned * 100) / 100,
@@ -1231,6 +1347,9 @@ export function LabourHisaabProvider({ children }) {
       payments,
       serviceExpenses,
       labourers,
+      dayStatusMap,
+      contractorId: scope.activeId,
+      autoRedistribute: true,
     });
   };
 
@@ -1244,6 +1363,9 @@ export function LabourHisaabProvider({ children }) {
       payments,
       serviceExpenses,
       labourers,
+      dayStatusMap,
+      contractorId: scope.activeId,
+      autoRedistribute: true,
     });
   };
 
@@ -1317,13 +1439,29 @@ export function LabourHisaabProvider({ children }) {
   };
 
   const getLabourerStatementMemo = (labourerId, month = selectedMonth) => {
+    const monthWork = workEntries.filter(e => (e.date || '').startsWith(month));
+    const datesInMonth = [...new Set(monthWork.map(e => e.date).filter(Boolean))];
+    let effectiveWork = [...workEntries];
+    for (const d of datesInMonth) {
+      if (needsDailyRedistribution({ workEntries: effectiveWork, date: d, contractorId: scope.activeId, dayStatusMap, labourers })) {
+        effectiveWork = redistributeDailyWorkAllocations({
+          workEntries: effectiveWork,
+          date: d,
+          contractorId: scope.activeId,
+          dayStatusMap,
+          labourers,
+        });
+      }
+    }
     return calculateLabourerStatement({
       labourerId,
       yearMonth: month,
-      workEntries,
+      workEntries: effectiveWork,
       payments,
       serviceExpenses,
       labourers,
+      dayStatusMap,
+      contractorId: scope.activeId,
     });
   };
 
@@ -1335,6 +1473,9 @@ export function LabourHisaabProvider({ children }) {
       payments,
       serviceExpenses,
       labourers,
+      dayStatusMap,
+      contractorId: scope.activeId,
+      autoRedistribute: true,
     });
   };
 

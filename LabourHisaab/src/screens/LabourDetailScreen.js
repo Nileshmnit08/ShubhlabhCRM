@@ -66,21 +66,33 @@ export default function LabourDetailScreen({ route, navigation }) {
 
     // 1. Work Entries
     workEntries.forEach(entry => {
+      const explicitAlloc = (entry.allocations || []).find(a => a.labourerId === labourerId);
       const isParticipant =
+        explicitAlloc ||
         !entry.participatingLabourerIds ||
         entry.participatingLabourerIds.length === 0 ||
         entry.participatingLabourerIds.includes(labourerId);
 
       if (isParticipant) {
-        const shareCount = entry.participatingLabourerIds?.length || 1;
-        const labourerShare = (entry.totalAmount || 0) / shareCount;
+        let labourerShare = 0;
+        if (labourer.joinDate && entry.date && labourer.joinDate > entry.date) {
+          labourerShare = 0;
+        } else if (explicitAlloc) {
+          labourerShare = Number(explicitAlloc.allocatedAmount) || 0;
+        } else if (Array.isArray(entry.allocations) && entry.allocations.length > 0) {
+          labourerShare = 0;
+        } else {
+          const shareCount = entry.participatingLabourerIds?.length || 1;
+          labourerShare = (entry.totalAmount || 0) / shareCount;
+        }
+
         list.push({
           id: `w_${entry.id}`,
           type: 'work',
           date: entry.date,
           title: entry.categoryName,
           subtitle: `${entry.totalBags || 0} बोरी ${entry.totalKg ? `(${entry.totalKg} kg)` : ''}`,
-          amount: labourerShare,
+          amount: Math.round(labourerShare * 100) / 100,
           badge: 'मजदूरी कमाई',
           badgeColor: theme.colors.success,
           isCredit: true,

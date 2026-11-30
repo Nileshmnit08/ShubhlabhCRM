@@ -382,7 +382,7 @@ runTest('TEST 10: Verify Supabase and CRM synchronization produces identical res
   assert.strictEqual(activeAllocations.length, 7, 'CRM active allocations count is 7');
   assert.strictEqual(inactiveAllocations.length, 4, 'CRM inactive allocations count is 4');
 
-  const crmTotal = redistributedLines.reduce((sum, l) => sum + l.allocated_amount, 0);
+  const crmTotal = Math.round(redistributedLines.reduce((sum, l) => sum + l.allocated_amount, 0) * 100) / 100;
   assert.strictEqual(crmTotal, 1200, 'CRM distributed total matches ₹1,200 exactly');
 });
 

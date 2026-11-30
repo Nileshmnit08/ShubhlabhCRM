@@ -189,7 +189,8 @@ test('groupedDailyEntries, detailedLabourerLedger, workTypeSummary, and CSV expo
   assert.equal(ledger[0].approvedEarned, 1050);
   assert.equal(ledger[0].pendingEarned, 420);
   assert.equal(ledger[0].paid, 500);
-  assert.equal(ledger[0].payableBalance, 550); // 1050 - 500
+  assert.equal(ledger[0].payableBalance, 970); // 1470 - 500 (Total Earned - Paid)
+  assert.equal(ledger[0].approvedPayableBalance, 550); // 1050 - 500 (Approved Earned - Paid)
   assert.equal(ledger[0].workHistory.length, 2);
 
   // 3. Work Type Summary

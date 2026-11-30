@@ -59,22 +59,19 @@ export function distributeExpenseDeduction(totalAmount, allocationType, labourer
     }];
   }
 
-  // Group deduction with penny-level rounding
+  // Group deduction with penny-level rounding using exact integer paise
   const count = labourerIds.length;
-  const baseShare = Math.floor((numAmount / count) * 100) / 100;
-  let distributedSum = 0;
+  const totalPaise = Math.round(numAmount * 100);
+  const basePaise = Math.floor(totalPaise / count);
+  const remPaise = totalPaise % count;
+  const startIndex = count - remPaise;
   const deductions = [];
 
   for (let i = 0; i < count; i++) {
-    let share = baseShare;
-    if (i === count - 1) {
-      share = Math.round((numAmount - distributedSum) * 100) / 100;
-    } else {
-      distributedSum = Math.round((distributedSum + share) * 100) / 100;
-    }
+    const paise = basePaise + (i >= startIndex ? 1 : 0);
     deductions.push({
       labourerId: labourerIds[i],
-      deductionAmount: share,
+      deductionAmount: Math.round(paise) / 100,
     });
   }
 

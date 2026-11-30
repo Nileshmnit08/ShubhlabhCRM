@@ -656,7 +656,7 @@ export default function AddWorkEntryScreen({ navigation, route }) {
 
           <View style={styles.labourerChipsGrid}>
             {labourers
-              .filter(l => l.isActive)
+              .filter(l => (typeof isLabourerActiveOnDate === 'function' ? isLabourerActiveOnDate(l.id, workDate) : l.isActive))
               .map((lab) => {
                 const isSelected = selectedLabourerIds.includes(lab.id);
                 const alloc = labourAllocations.find(a => a.labourerId === lab.id);

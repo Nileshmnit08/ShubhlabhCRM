@@ -50,6 +50,7 @@ export default function IndividualStatementScreen({ route, navigation }) {
     workEntries,
     payments,
     serviceExpenses,
+    getLabourerStatement,
   } = useLabourHisaab();
 
   const [currentLabourerId, setCurrentLabourerId] = useState(initialLabourerId);
@@ -72,88 +73,36 @@ export default function IndividualStatementScreen({ route, navigation }) {
     return AVAILABLE_MONTHS.find(m => m.id === selectedMonth)?.label || selectedMonth;
   }, [selectedMonth]);
 
-  // Dynamically compute ledger metrics from saved database records
+  // Dynamically compute ledger metrics using central getLabourerStatement
   const dynamicStatement = useMemo(() => {
-    const monthWork = workEntries.filter(e => {
-      const isMonth = (e.date || '').startsWith(selectedMonth);
-      const isParticipant = !e.participatingLabourerIds || e.participatingLabourerIds.includes(currentLabourerId);
-      return isMonth && isParticipant;
-    });
-
-    const monthPayments = payments.filter(p => {
-      return (p.date || '').startsWith(selectedMonth) && p.labourerId === currentLabourerId;
-    });
-
-    const monthExpenses = serviceExpenses.filter(exp => {
+    const stmt = getLabourerStatement(currentLabourerId, selectedMonth);
+    const mPayments = payments.filter(p => (p.date || '').startsWith(selectedMonth) && p.labourerId === currentLabourerId);
+    const mExpenses = serviceExpenses.filter(exp => {
       if (exp.allocationType === 'contractor_expense') return false;
-      const isMonth = (exp.date || '').startsWith(selectedMonth);
-      const isAllocated = (exp.allocatedLabourerIds || []).includes(currentLabourerId);
-      return isMonth && isAllocated;
+      return (exp.date || '').startsWith(selectedMonth) && (exp.allocatedLabourerIds || []).includes(currentLabourerId);
     });
-
-    // 1. Working Days
-    const workingDaysSet = new Set();
-    let totalWeight = 0;
-    let earned = 0;
-
-    monthWork.forEach(e => {
-      workingDaysSet.add(e.date);
-      totalWeight += (Number(e.totalWeightKg || e.totalKg) || 0);
-
-      const participants = e.participatingLabourerIds || [];
-      const explicitAlloc = (e.allocations || []).find(a => a.labourerId === currentLabourerId);
-      const share = explicitAlloc
-        ? Number(explicitAlloc.allocatedAmount)
-        : (Number(e.totalAmount) / (participants.length || 1));
-      earned += share;
-    });
-
-    // 2. Payments
-    let paid = 0;
-    monthPayments.forEach(p => {
-      workingDaysSet.add(p.date);
-      paid += (Number(p.amount) || 0);
-    });
-
-    // 3. Service Expenses Breakdown
-    let foodExpense = 0;
-    let transportExpense = 0;
-    let otherExpenses = 0;
-
-    monthExpenses.forEach(exp => {
-      const count = (exp.allocatedLabourerIds || []).length || 1;
-      const share = exp.allocationType === 'individual'
-        ? Number(exp.amount)
-        : (exp.deductions?.find(d => d.labourerId === currentLabourerId)?.deductionAmount || (Number(exp.amount) / count));
-
-      if (exp.category === 'food_meals') {
-        foodExpense += share;
-      } else if (exp.category === 'transportation') {
-        transportExpense += share;
-      } else {
-        otherExpenses += share;
-      }
-    });
-
-    const totalServiceExpense = Math.round((foodExpense + transportExpense + otherExpenses) * 100) / 100;
-    const totalDeductions = Math.round((paid + totalServiceExpense) * 100) / 100;
-    const remainingBalance = Math.round((earned - totalDeductions) * 100) / 100;
 
     return {
-      workingDays: workingDaysSet.size,
-      totalWeightKg: totalWeight > 0 ? totalWeight.toLocaleString('en-IN') : '0',
-      totalEarned: Math.round(earned * 100) / 100,
-      totalPaid: Math.round(paid * 100) / 100,
-      foodExpense: Math.round(foodExpense * 100) / 100,
-      transportExpense: Math.round(transportExpense * 100) / 100,
-      totalServiceExpense,
-      totalDeductions,
-      remainingBalance,
-      monthWork,
-      monthPayments,
-      monthExpenses,
+      ...stmt,
+      workingDays: stmt.days ?? stmt.workingDays ?? 0,
+      totalWeightKg: stmt.totalWeightProcessedKg > 0 ? stmt.totalWeightProcessedKg.toLocaleString('en-IN') : '0',
+      totalEarned: stmt.totalLabourEarned || 0,
+      approvedEarned: stmt.approvedEarned || 0,
+      pendingEarned: stmt.pendingEarned || 0,
+      totalPaid: stmt.totalAmountPaid || 0,
+      foodExpense: stmt.totalAllocatedFoodExpenses || 0,
+      transportExpense: stmt.totalOtherAllocatedExpenses || 0,
+      totalServiceExpense: stmt.totalAllocatedServiceExpenses || 0,
+      totalDeductions: Math.round(((stmt.totalAmountPaid || 0) + (stmt.totalAllocatedServiceExpenses || 0)) * 100) / 100,
+      remainingBalance: stmt.remainingBalance || 0,
+      payableBalance: stmt.payableBalance || stmt.remainingBalance || 0,
+      monthWork: stmt.workEntries || [],
+      monthPayments: mPayments,
+      monthExpenses: mExpenses,
+      dayWiseDetails: stmt.dayWiseDetails || [],
+      periodReconciliation: stmt.periodReconciliation || {},
     };
-  }, [workEntries, payments, serviceExpenses, selectedMonth, currentLabourerId]);
+  }, [currentLabourerId, selectedMonth, getLabourerStatement, payments, serviceExpenses]);
 
   const handleShareWhatsApp = () => {
     setShowShareModal(true);
@@ -396,10 +345,65 @@ export default function IndividualStatementScreen({ route, navigation }) {
           </View>
         )}
 
-        {/* SUB-TAB 2: DAILY CHRONOLOGICAL LOG */}
+        {/* SUB-TAB 2: DAILY CHRONOLOGICAL LOG & DAY-WISE DETAILS */}
         {activeSubTab === 'daily' && (
           <View style={styles.tabContentContainer}>
-            <Text style={styles.tabSectionTitle}>दैनिक कार्य व भुगतान लॉग</Text>
+            <Text style={styles.tabSectionTitle}>दैनिक कार्य व मजदूरी विवरण (Day-Wise Details)</Text>
+
+            {(!dynamicStatement.dayWiseDetails || dynamicStatement.dayWiseDetails.length === 0) ? (
+              <Text style={{ fontSize: 13, color: '#64748B', marginBottom: 12 }}>इस महीने कोई कार्य विवरण दर्ज नहीं है।</Text>
+            ) : (
+              dynamicStatement.dayWiseDetails.map((dayItem, idx) => (
+                <View key={idx} style={[styles.dailyItemRow, { flexDirection: 'column', alignItems: 'stretch', gap: 4, paddingVertical: 10 }]}>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <Text style={[styles.dailyItemDate, { fontWeight: '800', color: '#1E293B', fontSize: 14 }]}>
+                      {dayItem.date} {dayItem.dayHindi ? `(${dayItem.dayHindi})` : dayItem.day ? `(${dayItem.day})` : ''}
+                    </Text>
+                    <View style={{
+                      backgroundColor: dayItem.status === 'Approved' ? '#ECFDF5' : '#FFFBEB',
+                      paddingHorizontal: 8,
+                      paddingVertical: 2,
+                      borderRadius: 4,
+                    }}>
+                      <Text style={{
+                        fontSize: 11,
+                        fontWeight: '700',
+                        color: dayItem.status === 'Approved' ? '#047857' : '#B45309',
+                      }}>
+                        {dayItem.status === 'Approved' ? 'स्वीकृत' : 'विचाराधीन'}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 2 }}>
+                    <Text style={{ fontSize: 12, color: '#64748B' }}>
+                      सक्रिय मजदूर: <Text style={{ fontWeight: '700', color: '#1E293B' }}>{dayItem.activeLabourCount}</Text>
+                    </Text>
+                    <Text style={{ fontSize: 12, color: '#64748B' }}>
+                      दैनिक कुल मजदूरी: <Text style={{ fontWeight: '700', color: '#1E293B' }}>₹ {Number(dayItem.dailyTotalWages || 0).toLocaleString('en-IN')}</Text>
+                    </Text>
+                  </View>
+
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 2 }}>
+                    <Text style={{ fontSize: 12, color: '#475569' }}>
+                      कार्य: {dayItem.workType}
+                    </Text>
+                    <Text style={{ fontSize: 14, fontWeight: '900', color: dayItem.labourerShare > 0 ? '#137A38' : '#64748B' }}>
+                      मजदूर हिस्सा: ₹ {Number(dayItem.labourerShare || 0).toLocaleString('en-IN')}
+                    </Text>
+                  </View>
+
+                  {dayItem.deduction > 0 ? (
+                    <Text style={{ fontSize: 11, color: '#D92D20', fontWeight: '600', alignSelf: 'flex-end' }}>
+                      कटौती: - ₹ {Number(dayItem.deduction).toLocaleString('en-IN')}
+                    </Text>
+                  ) : null}
+                </View>
+              ))
+            )}
+
+            {/* Payments & Deductions Logs */}
+            <Text style={[styles.tabSectionTitle, { marginTop: 16 }]}>दैनिक भुगतान व कटौती लॉग</Text>
             {dynamicStatement.monthPayments.map((p) => (
               <View key={p.id} style={styles.dailyItemRow}>
                 <View>
@@ -422,6 +426,53 @@ export default function IndividualStatementScreen({ route, navigation }) {
                 </Text>
               </View>
             ))}
+
+            {/* Period Reconciliation Box */}
+            <View style={{ marginTop: 20, padding: 12, backgroundColor: '#F8FAFC', borderRadius: 10, borderWidth: 1, borderColor: '#E2E8F0' }}>
+              <Text style={{ fontSize: 14, fontWeight: '900', color: '#1E293B', marginBottom: 10 }}>
+                अवधि समाधान (Period Reconciliation)
+              </Text>
+              <View style={{ gap: 6 }}>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                  <Text style={{ fontSize: 12, color: '#64748B' }}>कुल कार्य दिवस</Text>
+                  <Text style={{ fontSize: 13, fontWeight: '800', color: '#1E293B' }}>{dynamicStatement.workingDays} दिन</Text>
+                </View>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                  <Text style={{ fontSize: 12, color: '#64748B' }}>कुल दैनिक मजदूरी (कार्य दिवसों की)</Text>
+                  <Text style={{ fontSize: 13, fontWeight: '800', color: '#1E293B' }}>₹ {Number(dynamicStatement.periodReconciliation?.totalDailyWages || 0).toLocaleString('en-IN')}</Text>
+                </View>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                  <Text style={{ fontSize: 12, color: '#64748B' }}>कुल व्यक्तिगत कमाई (Total Earned)</Text>
+                  <Text style={{ fontSize: 13, fontWeight: '900', color: '#137A38' }}>₹ {Number(dynamicStatement.totalEarned || 0).toLocaleString('en-IN')}</Text>
+                </View>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                  <Text style={{ fontSize: 12, color: '#64748B' }}>स्वीकृत कमाई (Approved Earned)</Text>
+                  <Text style={{ fontSize: 13, fontWeight: '800', color: '#047857' }}>₹ {Number(dynamicStatement.approvedEarned || 0).toLocaleString('en-IN')}</Text>
+                </View>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                  <Text style={{ fontSize: 12, color: '#64748B' }}>विचाराधीन कमाई (Pending Earned)</Text>
+                  <Text style={{ fontSize: 13, fontWeight: '800', color: '#B45309' }}>₹ {Number(dynamicStatement.pendingEarned || 0).toLocaleString('en-IN')}</Text>
+                </View>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                  <Text style={{ fontSize: 12, color: '#64748B' }}>कुल दिया गया भुगतान (Paid)</Text>
+                  <Text style={{ fontSize: 13, fontWeight: '800', color: '#2563EB' }}>₹ {Number(dynamicStatement.totalPaid || 0).toLocaleString('en-IN')}</Text>
+                </View>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                  <Text style={{ fontSize: 12, color: '#64748B' }}>कुल सेवा कटौती (Deductions)</Text>
+                  <Text style={{ fontSize: 13, fontWeight: '800', color: '#64748B' }}>₹ {Number(dynamicStatement.totalServiceExpense || 0).toLocaleString('en-IN')}</Text>
+                </View>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', borderTopWidth: 1, borderTopColor: '#CBD5E1', paddingTop: 6, marginTop: 4 }}>
+                  <Text style={{ fontSize: 13, fontWeight: '900', color: dynamicStatement.remainingBalance >= 0 ? '#137A38' : '#D92D20' }}>
+                    कुल बकाया शेष (Payable Balance)
+                  </Text>
+                  <Text style={{ fontSize: 15, fontWeight: '900', color: dynamicStatement.remainingBalance >= 0 ? '#137A38' : '#D92D20' }}>
+                    {dynamicStatement.remainingBalance < 0
+                      ? `- ₹ ${Math.abs(dynamicStatement.remainingBalance).toLocaleString('en-IN')}`
+                      : `₹ ${Number(dynamicStatement.remainingBalance || 0).toLocaleString('en-IN')}`}
+                  </Text>
+                </View>
+              </View>
+            </View>
           </View>
         )}
 

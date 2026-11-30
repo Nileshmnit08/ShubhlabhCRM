@@ -267,9 +267,46 @@ export function groupedDailyEntries({ entries = [], lines = [], contractorsById 
 /**
  * Detailed labourer balances and history for drill-down.
  */
-export function detailedLabourerLedger({ lines = [], payments = [], deductions = [], entries = [], labourersById = {} }) {
+export function detailedLabourerLedger({
+  lines = [],
+  payments = [],
+  deductions = [],
+  entries = [],
+  labourersById = {},
+  dayStatusMap = {},
+}) {
   const entriesById = Object.fromEntries(entries.map(e => [e.id, e]));
   const by = new Map();
+
+  // Pre-calculate daily total wages and active counts per date
+  const daySummaryMap = new Map();
+  entries.forEach(e => {
+    const d = String(e.work_date || '').slice(0, 10);
+    if (!d) return;
+    if (!daySummaryMap.has(d)) {
+      daySummaryMap.set(d, {
+        date: d,
+        totalWages: 0,
+        entries: [],
+        lines: [],
+        activeLabourers: new Set(),
+      });
+    }
+    const ds = daySummaryMap.get(d);
+    ds.totalWages += num(e.calculated_labour_amount || e.total_amount || e.totalAmount);
+    ds.entries.push(e);
+  });
+
+  lines.forEach(l => {
+    const d = String(l.work_date || '').slice(0, 10);
+    if (daySummaryMap.has(d)) {
+      const ds = daySummaryMap.get(d);
+      ds.lines.push(l);
+      if (num(l.allocated_amount) > 0) {
+        ds.activeLabourers.add(l.labourer_id);
+      }
+    }
+  });
 
   const getLabourer = (id) => {
     if (!by.has(id)) {
@@ -279,6 +316,7 @@ export function detailedLabourerLedger({ lines = [], payments = [], deductions =
         name: lab.name || '—',
         localId: lab.local_id || '',
         active: lab.active_status !== false,
+        workingDaysSet: new Set(),
         approvedDays: new Set(),
         pendingDays: new Set(),
         approvedEarned: 0,
@@ -298,12 +336,18 @@ export function detailedLabourerLedger({ lines = [], payments = [], deductions =
     const entry = entriesById[l.work_entry_id] || {};
     const approved = isApproved(entry.approval_status);
     const amount = num(l.allocated_amount);
+    if (amount > 0) {
+      r.workingDaysSet.add(l.work_date);
+      if (approved) {
+        r.approvedDays.add(l.work_date);
+      } else {
+        r.pendingDays.add(l.work_date);
+      }
+    }
     if (approved) {
       r.approvedEarned += amount;
-      r.approvedDays.add(l.work_date);
     } else {
       r.pendingEarned += amount;
-      r.pendingDays.add(l.work_date);
     }
     r.workHistory.push({
       id: l.allocation_id || `${l.work_entry_id}_${l.labourer_id}`,
@@ -339,6 +383,7 @@ export function detailedLabourerLedger({ lines = [], payments = [], deductions =
       id: d.id || `${d.expense_id}_${d.labourer_id}`,
       expenseId: d.expense_id,
       amount,
+      date: d.expense_date || d.date || '',
     });
   });
 
@@ -349,13 +394,64 @@ export function detailedLabourerLedger({ lines = [], payments = [], deductions =
       const paid = round2(r.paid);
       const deducted = round2(r.deducted);
       const totalEarned = round2(approvedEarned + pendingEarned);
-      const payableBalance = round2(approvedEarned - paid - deducted);
+      const payableBalance = round2(totalEarned - paid - deducted);
+      const approvedPayableBalance = round2(approvedEarned - paid - deducted);
 
       r.workHistory.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
       r.paymentHistory.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
 
+      // Build Day-Wise Work & Earnings Details (sorted chronologically)
+      const dayMap = new Map();
+      r.workHistory.forEach(w => {
+        const d = w.date;
+        if (!dayMap.has(d)) {
+          const ds = daySummaryMap.get(d) || { totalWages: 0, activeLabourers: new Set() };
+          const dObj = new Date(d + 'T12:00:00Z');
+          const dayName = isNaN(dObj.getTime())
+            ? ''
+            : ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][dObj.getUTCDay()];
+
+          // Calculate any deduction for this labourer on date d
+          const dayDeductions = r.deductionHistory
+            .filter(dh => dh.date === d)
+            .reduce((s, dh) => s + dh.amount, 0);
+
+          dayMap.set(d, {
+            date: d,
+            day: dayName,
+            activeLabourCount: ds.activeLabourers.size || (w.allocatedAmount > 0 ? 1 : 0),
+            dailyTotalWages: round2(ds.totalWages),
+            labourerShare: 0,
+            status: w.status,
+            workType: w.workType,
+            workEntryId: w.workEntryId,
+            deduction: round2(dayDeductions),
+          });
+        }
+        const item = dayMap.get(d);
+        item.labourerShare = round2(item.labourerShare + w.allocatedAmount);
+        if (w.status === 'Pending') item.status = 'Pending';
+      });
+
+      const dayWiseDetails = [...dayMap.values()].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+      const totalDailyWagesAcrossPeriod = dayWiseDetails
+        .filter(d => d.labourerShare > 0)
+        .reduce((sum, d) => sum + d.dailyTotalWages, 0);
+
+      const periodReconciliation = {
+        totalEligibleWorkingDays: r.workingDaysSet.size,
+        totalDailyWages: round2(totalDailyWagesAcrossPeriod),
+        totalIndividualEarnings: totalEarned,
+        totalApprovedEarnings: approvedEarned,
+        totalPendingEarnings: pendingEarned,
+        totalPaymentsReceived: paid,
+        totalDeductions: deducted,
+        finalOutstandingBalance: payableBalance,
+      };
+
       return {
         ...r,
+        days: r.workingDaysSet.size,
         approvedDays: r.approvedDays.size,
         pendingDays: r.pendingDays.size,
         approvedEarned,
@@ -364,6 +460,9 @@ export function detailedLabourerLedger({ lines = [], payments = [], deductions =
         paid,
         deducted,
         payableBalance,
+        approvedPayableBalance,
+        dayWiseDetails,
+        periodReconciliation,
       };
     })
     .sort((a, b) => b.payableBalance - a.payableBalance || a.name.localeCompare(b.name));
@@ -464,7 +563,7 @@ export function generateLabourerBalancesCsv(labourers = [], { contractorName = '
       escape(l.name),
       escape(l.localId),
       l.active ? 'Active' : 'Inactive',
-      l.approvedDays || l.days || 0,
+      l.days ?? l.approvedDays ?? 0,
       l.approvedEarned ?? l.earned ?? 0,
       l.pendingEarned ?? 0,
       l.totalEarned ?? l.earned ?? 0,
@@ -749,6 +848,7 @@ export function redistributeDailyLabour({
   entries = [],
   lines = [],
   dayStatusMap = {},
+  labourers = [],
 }) {
   const targetDate = String(workDate || '').slice(0, 10);
   if (!targetDate) return [...lines];
@@ -786,6 +886,31 @@ export function redistributeDailyLabour({
     const entry = dayEntryMap.get(entryId);
     const entryAmount = round2(num(entry?.calculated_labour_amount));
 
+    // Ensure all eligible active labourers on this date have a line for this work entry
+    const entryLabourerIds = new Set(entryLines.map(l => l.labourer_id));
+    if (Array.isArray(labourers) && labourers.length > 0) {
+      labourers.forEach(l => {
+        const cId = entry?.contractor_id || contractorId;
+        if (l.contractor_id && cId && cId !== 'ALL' && l.contractor_id !== cId) return;
+        const joinDate = l.join_date || l.joining_date || l.joinDate;
+        if (joinDate && targetDate && joinDate > targetDate) return;
+        const defaultActive = (l.active_status !== false) && (l.isActive ?? true);
+        const isActive = isLabourerActiveOnDay(dayStatusMap, cId, targetDate, l.id, defaultActive);
+        if (isActive && !entryLabourerIds.has(l.id)) {
+          entryLines.push({
+            allocation_id: `alloc_${entryId}_${l.id}`,
+            work_entry_id: entryId,
+            contractor_id: entry?.contractor_id || (cId !== 'ALL' ? cId : ''),
+            work_date: targetDate,
+            labourer_id: l.id,
+            labourer_name: l.name || '',
+            allocated_amount: 0,
+          });
+          entryLabourerIds.add(l.id);
+        }
+      });
+    }
+
     if (entryLines.length === 0) continue;
 
     // Check who is active on this day
@@ -793,7 +918,14 @@ export function redistributeDailyLabour({
     const inactiveLines = [];
 
     entryLines.forEach(line => {
-      const active = isLabourerActiveOnDay(dayStatusMap, line.contractor_id || entry.contractor_id, targetDate, line.labourer_id, true);
+      const lab = Array.isArray(labourers) ? labourers.find(x => x.id === line.labourer_id) : null;
+      const joinDate = lab?.join_date || lab?.joining_date || lab?.joinDate;
+      if (joinDate && targetDate && joinDate > targetDate) {
+        inactiveLines.push(line);
+        return;
+      }
+      const defaultActive = lab ? ((lab.active_status !== false) && (lab.isActive ?? true)) : true;
+      const active = isLabourerActiveOnDay(dayStatusMap, line.contractor_id || entry.contractor_id, targetDate, line.labourer_id, defaultActive);
       if (active) {
         activeLines.push(line);
       } else {
@@ -813,20 +945,17 @@ export function redistributeDailyLabour({
     }
 
     const n = activeLines.length;
-    let allocatedSum = 0;
+    const totalPaise = Math.round(entryAmount * 100);
+    const basePaise = Math.floor(totalPaise / n);
+    const remPaise = totalPaise % n;
+    const startIndex = n - remPaise;
 
-    // Distribute equally with penny-perfect remainder to last labourer
+    // Distribute equally with exact integer paise (max difference <= 1 paisa)
     activeLines.forEach((line, index) => {
-      let share;
-      if (index < n - 1) {
-        share = Math.floor((entryAmount * 100) / n) / 100;
-        allocatedSum = round2(allocatedSum + share);
-      } else {
-        share = round2(entryAmount - allocatedSum);
-      }
+      const paise = basePaise + (index >= startIndex ? 1 : 0);
       updatedDayLines.push({
         ...line,
-        allocated_amount: share,
+        allocated_amount: Math.round(paise) / 100,
       });
     });
 
@@ -928,7 +1057,7 @@ export function getDailyLabourersSummary({
 /**
  * Redistributes labour across all (work_date, contractor_id) groups present in entries/lines.
  */
-export function redistributeAllLines(entriesList = [], linesList = [], dayStatusMap = {}) {
+export function redistributeAllLines(entriesList = [], linesList = [], dayStatusMap = {}, labourersList = []) {
   if (!entriesList || !entriesList.length || !linesList || !linesList.length) {
     return linesList || [];
   }
@@ -955,6 +1084,7 @@ export function redistributeAllLines(entriesList = [], linesList = [], dayStatus
       entries: dayEntries,
       lines: currentLines,
       dayStatusMap,
+      labourers: labourersList,
     });
   });
 

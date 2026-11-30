@@ -166,6 +166,13 @@ export default function LabourListScreen({ navigation }) {
   // Handler: Direct Active/Inactive Toggle (LH-LABOUR-LIFECYCLE-FIX-03)
   const handleToggleStatus = async (lab) => {
     if (togglingId) return; // Prevent duplicate rapid requests (TEST J)
+    if (lab.joinDate && selectedDate < lab.joinDate) {
+      Alert.alert(
+        'अमान्य तारीख',
+        `${lab.name} का कार्य प्रारंभ ${formatHindiDate(lab.joinDate)} से है। इससे पूर्व की तारीख पर स्थिति नहीं बदली जा सकती।`
+      );
+      return;
+    }
     setTogglingId(lab.id);
     try {
       const nextActive = await toggleLabourerStatus(lab.id, selectedDate);
