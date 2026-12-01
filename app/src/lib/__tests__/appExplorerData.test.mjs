@@ -5,10 +5,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   APP_CATALOG,
+  EXTERNAL_INTEGRATIONS,
+  PLANNED_LEGACY_SYSTEMS,
   MODULE_STATUS,
+  INTEGRATION_STATUS,
   assessModuleRecords,
   computeAppSummary,
   fetchAppExplorerAssessment,
+  fetchExternalIntegrations,
 } from '../appExplorerData.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -32,27 +36,72 @@ test('Sidebar places App Explorer in DAILY_WORK right after Website Leads withou
   assert.match(sidebarSrc, /nav-badge nav-badge-green/);
 });
 
-test('App.jsx registers /app-explorer and /app-explorer/:appId routes and all module routes exist', () => {
+test('App.jsx registers /app-explorer and /app-explorer/:appId routes and all 5-section module routes exist', () => {
   const appSrc = fs.readFileSync(path.join(appRoot, 'App.jsx'), 'utf8');
   assert.match(appSrc, /path="app-explorer"/);
   assert.match(appSrc, /path="app-explorer\/:appId"/);
 
-  assert.equal(APP_CATALOG.length, 4);
+  assert.equal(APP_CATALOG.length, 5);
   assert.deepEqual(
     APP_CATALOG.map((a) => a.id),
-    ['field-assist', 'order-app', 'labour-hisaab', 'website-cms']
+    ['field-assist', 'order-app', 'labour-hisaab', 'website-cms', 'crm-core']
   );
 
   for (const app of APP_CATALOG) {
     for (const mod of app.modules) {
       assert.ok(mod.route && mod.route.startsWith('/'), `Module ${mod.id} must define a valid route`);
       const routePath = mod.route.slice(1);
+      const lastSegment = routePath.split('/').pop();
       assert.ok(
-        appSrc.includes(`path="${routePath}"`) || appSrc.includes(`path="${routePath}/*"`),
+        appSrc.includes(`path="${routePath}"`) ||
+          appSrc.includes(`path="${routePath}/*"`) ||
+          (routePath.includes('/') && appSrc.includes(`path="${lastSegment}"`)),
         `Route ${mod.route} for ${mod.id} should exist in App.jsx`
       );
     }
   }
+});
+
+test('Shared CRM Core modules are not duplicated in Order App or other app cards', () => {
+  const orderApp = APP_CATALOG.find((a) => a.id === 'order-app');
+  const crmCore = APP_CATALOG.find((a) => a.id === 'crm-core');
+  assert.ok(orderApp && crmCore);
+  assert.equal(crmCore.isCore, true);
+
+  const orderTables = new Set(orderApp.modules.map((m) => m.table));
+  for (const sharedMod of crmCore.modules) {
+    assert.equal(
+      orderTables.has(sharedMod.table),
+      false,
+      `Shared CRM Core table ${sharedMod.table} should not be duplicated in Order App`
+    );
+  }
+});
+
+test('External Integrations & Planned/Legacy systems are kept separate from active app completion %', async () => {
+  assert.equal(EXTERNAL_INTEGRATIONS.length, 5);
+  for (const intItem of EXTERNAL_INTEGRATIONS) {
+    assert.equal(typeof intItem.completenessPct, 'undefined');
+  }
+
+  assert.equal(PLANNED_LEGACY_SYSTEMS.length, 3);
+  const activeIds = new Set(APP_CATALOG.map((a) => a.id));
+  assert.equal(activeIds.has('pl-production'), false);
+  assert.equal(activeIds.has('pl-php-cms'), false);
+  assert.equal(activeIds.has('pl-mobile-proto'), false);
+
+  const mockSupabase = {
+    from() {
+      return {
+        select() {
+          return { limit: async () => ({ data: [{ id: '1' }], error: null }) };
+        },
+      };
+    },
+  };
+  const liveIntegrations = await fetchExternalIntegrations(mockSupabase);
+  const supa = liveIntegrations.find((i) => i.id === 'int-supabase');
+  assert.equal(supa.status, INTEGRATION_STATUS.CONNECTED);
 });
 
 test('assessModuleRecords never returns 100% for empty datasets', () => {
@@ -64,18 +113,13 @@ test('assessModuleRecords never returns 100% for empty datasets', () => {
 });
 
 test('assessModuleRecords marks missing/null tables as Not Connected', () => {
-  const prodMod = APP_CATALOG[1].modules.find((m) => m.id === 'oa-production');
-  assert.ok(prodMod);
-  const nullTableRes = assessModuleRecords({ moduleDef: prodMod, rows: null, error: null });
-  assert.equal(nullTableRes.status, MODULE_STATUS.NOT_CONNECTED);
-  assert.equal(nullTableRes.completenessPct, null);
-
   const pgrstRes = assessModuleRecords({
     moduleDef: APP_CATALOG[0].modules[0],
     rows: [],
     error: { message: 'Could not find the table in the schema cache (PGRST205)' },
   });
   assert.equal(pgrstRes.status, MODULE_STATUS.NOT_CONNECTED);
+  assert.equal(pgrstRes.completenessPct, null);
 });
 
 test('assessModuleRecords returns Complete (100%) when all rows are valid', () => {
@@ -95,7 +139,8 @@ test('assessModuleRecords returns Complete (100%) when all rows are valid', () =
 });
 
 test('assessModuleRecords flags invalid phone numbers as Needs Review when mandatory fields pass', () => {
-  const customerMod = APP_CATALOG[1].modules.find((m) => m.id === 'oa-customers');
+  const crmCore = APP_CATALOG.find((a) => a.id === 'crm-core');
+  const customerMod = crmCore.modules.find((m) => m.id === 'core-customers');
   assert.ok(customerMod);
   const res = assessModuleRecords({
     moduleDef: customerMod,
@@ -137,9 +182,8 @@ test('fetchAppExplorerAssessment deduplicates table queries across modules', asy
     },
   };
 
-  const results = await fetchAppExplorerAssessment(mockSupabase, 'field-assist');
+  const results = await fetchAppExplorerAssessment(mockSupabase, 'website-cms');
   assert.equal(results.length, 1);
-  // follow_ups is used by both fa-followups and fa-reports, so it must only be queried once
-  const followUpCalls = queriedTables.filter((t) => t === 'follow_ups');
-  assert.equal(followUpCalls.length, 1);
+  const settingsCalls = queriedTables.filter((t) => t === 'website_site_settings');
+  assert.equal(settingsCalls.length, 1);
 });

@@ -5,6 +5,7 @@ import {
   ShoppingCart,
   HardHat,
   Globe,
+  Database,
   CheckCircle2,
   AlertCircle,
   AlertTriangle,
@@ -17,6 +18,7 @@ const APP_ICONS = {
   'order-app': ShoppingCart,
   'labour-hisaab': HardHat,
   'website-cms': Globe,
+  'crm-core': Database,
 };
 
 function CircularProgressRing({ percentage, color }) {
@@ -121,17 +123,35 @@ export default function AppSummaryCard({ app }) {
             <Icon size={22} />
           </div>
           <div style={{ minWidth: 0 }}>
-            <h3
-              style={{
-                margin: 0,
-                fontSize: '16px',
-                fontWeight: 700,
-                color: '#0F172A',
-                lineHeight: 1.3,
-              }}
-            >
-              {app.name}
-            </h3>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <h3
+                style={{
+                  margin: 0,
+                  fontSize: '16px',
+                  fontWeight: 700,
+                  color: '#0F172A',
+                  lineHeight: 1.3,
+                }}
+              >
+                {app.name}
+              </h3>
+              {app.isCore && (
+                <span
+                  style={{
+                    fontSize: '10px',
+                    fontWeight: 700,
+                    padding: '2px 7px',
+                    borderRadius: '999px',
+                    background: '#CCFBF1',
+                    color: '#0F766E',
+                    textTransform: 'uppercase',
+                    letterSpacing: '0.03em',
+                  }}
+                >
+                  Central Core
+                </span>
+              )}
+            </div>
             <p
               style={{
                 margin: '3px 0 0',

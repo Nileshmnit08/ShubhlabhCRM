@@ -1,8 +1,17 @@
 /**
- * CRM-APP-EXPLORER-UI-01: App Explorer & Business Data Completeness Engine
+ * CRM-APP-EXPLORER-UI-01 / REVISION-02:
+ * App Explorer & Business Data Completeness Engine
  *
- * Maps the 4 connected business applications to their real CRM routes and
- * Supabase tables, and computes real, non-fabricated data completeness metrics.
+ * Five primary sections:
+ *   1. Field Assist (mobileFieldStaff)
+ *   2. Shubh Labh Order App (shubhlabh-order)
+ *   3. Labour Hisaab (LabourHisaab)
+ *   4. Website & CMS (PublicWebsite + /website-cms)
+ *   5. Shubh Labh CRM Core (Central Business Management System — shared modules owned here only)
+ *
+ * Companion sections (excluded from active app completion %):
+ *   - External Integrations (connection-health indicators only)
+ *   - Planned & Legacy Systems
  *
  * Strictly read-only: never mutates business records, never fabricates 100%
  * for empty datasets, and respects RLS using the authenticated Supabase client.
@@ -15,29 +24,41 @@ export const MODULE_STATUS = {
   NOT_CONNECTED: 'Not Connected',
 };
 
+export const INTEGRATION_STATUS = {
+  CONNECTED: 'Connected',
+  DEGRADED: 'Degraded',
+  UNREACHABLE: 'Unreachable',
+  NOT_VERIFIED: 'Not Verified',
+  MANUAL: 'Manual Import',
+  CLIENT_ONLY: 'Mobile Client Only',
+};
+
 const isValidIndianPhone = (val) => {
   if (!val) return false;
   const digits = String(val).replace(/\D/g, '');
-  const ten = digits.length === 12 && digits.startsWith('91')
-    ? digits.slice(2)
-    : digits.length === 11 && digits.startsWith('0')
-    ? digits.slice(1)
-    : digits;
+  const ten =
+    digits.length === 12 && digits.startsWith('91')
+      ? digits.slice(2)
+      : digits.length === 11 && digits.startsWith('0')
+      ? digits.slice(1)
+      : digits;
   return /^[6-9]\d{9}$/.test(ten);
 };
 
 const hasText = (val) => Boolean(val && String(val).trim().length > 0);
 
 /**
- * Authoritative 4-app & module catalog grounded in actual CRM routes and tables.
+ * Authoritative 5-section catalog grounded in actual CRM routes and Supabase tables.
+ * Shared CRM Core modules live exclusively under `crm-core` (no double counting).
  */
 export const APP_CATALOG = [
   {
     id: 'field-assist',
     name: 'Field Assist',
-    description: 'Field team, visits and follow-ups.',
+    description: 'Field team, attendance, visits, mobility and follow-ups.',
     accentColor: '#16A34A',
     accentBg: '#DCFCE7',
+    isCore: false,
     modules: [
       {
         id: 'fa-staff',
@@ -73,6 +94,22 @@ export const APP_CATALOG = [
         rowLabel: (r) => `${r.business_date || 'No date'} (${String(r.user_id || '').slice(0, 8)})`,
       },
       {
+        id: 'fa-mobility',
+        name: 'Field Mobility and Travel',
+        route: '/field-mobility',
+        table: 'vw_field_session_reconciliation',
+        select: 'id, user_id, session_date, status',
+        limit: 300,
+        description: 'Field travel sessions and expense reconciliation.',
+        validateRow: (row) => {
+          const missing = [];
+          if (!row.user_id) missing.push('user_id');
+          if (!row.session_date) missing.push('session_date');
+          return { missing, review: [] };
+        },
+        rowLabel: (r) => `${r.session_date || 'Session'} (${String(r.user_id || '').slice(0, 8)})`,
+      },
+      {
         id: 'fa-visits',
         name: 'Visits and Activities',
         route: '/activity',
@@ -99,16 +136,20 @@ export const APP_CATALOG = [
         description: 'Scheduled customer follow-ups with due dates and linked customers.',
         validateRow: (row) => {
           const missing = [];
+          const review = [];
           if (!row.party_id) missing.push('party_id');
           if (!row.due_at) missing.push('due_at');
           if (!hasText(row.status)) missing.push('status');
-          return { missing, review: [] };
+          if (row.status === 'Pending' && row.due_at && new Date(row.due_at) < new Date()) {
+            review.push('overdue');
+          }
+          return { missing, review };
         },
         rowLabel: (r) => `Follow-up ${String(r.id).slice(0, 8)} (${r.status || 'Unknown'})`,
       },
       {
         id: 'fa-messages',
-        name: 'Notifications and Messages',
+        name: 'Staff Messages',
         route: '/staff-messages',
         table: 'staff_messages',
         select: 'id, sender_id, message_text, created_at',
@@ -123,174 +164,122 @@ export const APP_CATALOG = [
         rowLabel: (r) => (r.message_text || '').slice(0, 40) || r.id,
       },
       {
-        id: 'fa-reports',
-        name: 'Follow-up Activity Reports',
-        route: '/reports/follow-up-activity',
-        table: 'follow_ups',
-        select: 'id, party_id, due_at, status',
-        limit: 500,
-        description: 'Follow-up completion & overdue tracking.',
+        id: 'fa-visitors',
+        name: 'Visitor Register',
+        route: '/visitors',
+        table: 'visitor_register',
+        select: 'id, visitor_name, mobile, purpose, status',
+        limit: 300,
+        description: 'Plant & office visitor passes and check-in logs.',
         validateRow: (row) => {
           const missing = [];
-          const review = [];
-          if (!row.due_at) missing.push('due_at');
-          if (row.status === 'Pending' && row.due_at && new Date(row.due_at) < new Date()) {
-            review.push('overdue');
-          }
-          return { missing, review };
+          if (!hasText(row.visitor_name)) missing.push('visitor_name');
+          if (!hasText(row.purpose)) missing.push('purpose');
+          return { missing, review: [] };
         },
-        rowLabel: (r) => `Follow-up ${String(r.id).slice(0, 8)}`,
+        rowLabel: (r) => r.visitor_name || r.id,
       },
     ],
   },
   {
     id: 'order-app',
     name: 'Shubh Labh Order App',
-    description: 'Customers, orders, production and dispatch.',
+    description: 'Buyer access, published prices, reward schemes and app releases.',
     accentColor: '#2563EB',
     accentBg: '#DBEAFE',
+    isCore: false,
     modules: [
       {
-        id: 'oa-customers',
-        name: 'Customer Master',
-        route: '/customers',
-        table: 'v_customer_master',
-        select: 'id, name, phone, mobile, city',
-        limit: 1000,
-        description: 'Customer records must have a name, valid 10-digit mobile, and city.',
+        id: 'oa-buyer-access',
+        name: 'Buyer App Access & Provisioning',
+        route: '/customer-access',
+        table: 'customer_app_sessions',
+        select: 'id, user_id, status, last_seen_at',
+        limit: 500,
+        description: 'Provisioned buyer sessions and Order App access status.',
         validateRow: (row) => {
           const missing = [];
-          const review = [];
-          if (!hasText(row.name)) missing.push('name');
-          const ph = row.mobile || row.phone;
-          if (!hasText(ph)) missing.push('mobile');
-          else if (!isValidIndianPhone(ph)) review.push('invalid_mobile');
-          if (!hasText(row.city)) missing.push('city');
-          return { missing, review };
+          if (!row.user_id) missing.push('user_id');
+          if (!hasText(row.status)) missing.push('status');
+          return { missing, review: [] };
         },
-        rowLabel: (r) => r.name || r.id,
+        rowLabel: (r) => `Buyer ${String(r.user_id || r.id).slice(0, 8)} (${r.status || 'Unknown'})`,
       },
       {
-        id: 'oa-products',
-        name: 'Product Master',
-        route: '/website-cms',
-        table: 'website_products',
-        select: 'id, name, slug, category_id, status',
+        id: 'oa-published-prices',
+        name: 'Customer Price Publishing',
+        route: '/customer-price-publishing',
+        table: 'customer_published_prices',
+        select: 'id, item_name, published_rate, is_active',
         limit: 500,
-        description: 'Catalogue products with name, slug, category, and published status.',
+        description: 'Buyer-facing published market & product rates.',
+        validateRow: (row) => {
+          const missing = [];
+          if (!hasText(row.item_name)) missing.push('item_name');
+          if (!(Number(row.published_rate) > 0)) missing.push('published_rate');
+          return { missing, review: [] };
+        },
+        rowLabel: (r) => `${r.item_name || 'Item'} (₹${r.published_rate || 0})`,
+      },
+      {
+        id: 'oa-rewards',
+        name: 'Reward Schemes & Slabs',
+        route: '/dealer-control',
+        table: 'dealer_schemes',
+        select: 'id, title, is_active',
+        limit: 200,
+        description: 'Active buyer reward schemes and target slabs.',
         validateRow: (row) => {
           const missing = [];
           const review = [];
-          if (!hasText(row.name)) missing.push('name');
-          if (!hasText(row.slug)) missing.push('slug');
-          if (!row.category_id) missing.push('category');
+          if (!hasText(row.title)) missing.push('title');
+          if (row.is_active === false) review.push('inactive_scheme');
+          return { missing, review };
+        },
+        rowLabel: (r) => r.title || r.id,
+      },
+      {
+        id: 'oa-updates',
+        name: 'Business Updates',
+        route: '/customer-updates',
+        table: 'business_updates',
+        select: 'id, title, status',
+        limit: 200,
+        description: 'Announcements and updates published to the Order App.',
+        validateRow: (row) => {
+          const missing = [];
+          const review = [];
+          if (!hasText(row.title)) missing.push('title');
           if (row.status && row.status !== 'published') review.push('unpublished');
           return { missing, review };
         },
-        rowLabel: (r) => r.name || r.slug || r.id,
+        rowLabel: (r) => r.title || r.id,
       },
       {
-        id: 'oa-raw-materials',
-        name: 'Raw Material Master',
-        route: '/raw-material-prices',
-        table: 'raw_material_master',
-        select: 'id, name, unit, is_active',
-        limit: 300,
-        description: 'Raw material definitions with name and measurement unit.',
+        id: 'oa-release',
+        name: 'App Distribution & Releases',
+        route: '/order-app',
+        table: 'app_release_config',
+        select: 'id, version_name, download_url, is_active',
+        limit: 50,
+        description: 'Order App APK release version and download metadata.',
         validateRow: (row) => {
           const missing = [];
-          if (!hasText(row.name)) missing.push('name');
-          if (!hasText(row.unit)) missing.push('unit');
+          if (!hasText(row.version_name)) missing.push('version_name');
+          if (!hasText(row.download_url)) missing.push('download_url');
           return { missing, review: [] };
         },
-        rowLabel: (r) => r.name || r.id,
-      },
-      {
-        id: 'oa-transporters',
-        name: 'Transporter Master',
-        route: '/logistics',
-        table: 'transporter_metadata',
-        select: 'transporter_name, contact_number, is_fraud',
-        limit: 500,
-        description: 'Transporter directory with valid 10-digit contact numbers.',
-        validateRow: (row) => {
-          const missing = [];
-          const review = [];
-          if (!hasText(row.transporter_name)) missing.push('transporter_name');
-          if (!hasText(row.contact_number)) missing.push('contact_number');
-          else if (!isValidIndianPhone(row.contact_number)) review.push('invalid_contact');
-          if (row.is_fraud) review.push('flagged_fraud');
-          return { missing, review };
-        },
-        rowLabel: (r) => r.transporter_name || 'Unnamed Transporter',
-      },
-      {
-        id: 'oa-requirements',
-        name: 'Requirements and Orders',
-        route: '/requirements',
-        table: 'requirements',
-        select: 'id, customer_name, party_id, quantity, status',
-        limit: 1000,
-        description: 'Customer requirements with linked customer, positive quantity, and status.',
-        validateRow: (row) => {
-          const missing = [];
-          if (!row.party_id && !hasText(row.customer_name)) missing.push('customer');
-          if (!(Number(row.quantity) > 0)) missing.push('quantity');
-          if (!hasText(row.status)) missing.push('status');
-          return { missing, review: [] };
-        },
-        rowLabel: (r) => `${r.customer_name || 'Order'} (${r.quantity || 0})`,
-      },
-      {
-        id: 'oa-production',
-        name: 'Production',
-        route: '/requirements',
-        table: null, // No dedicated production_batches table connected in CRM yet
-        description: 'Production batch & inventory readiness.',
-      },
-      {
-        id: 'oa-dispatch',
-        name: 'Dispatch',
-        route: '/dispatches',
-        table: 'requirement_dispatches',
-        select: 'id, requirement_id, transporter_name, driver_mobile, quantity, status',
-        limit: 1000,
-        description: 'Dispatched orders with transporter name, valid mobile, and quantity.',
-        validateRow: (row) => {
-          const missing = [];
-          const review = [];
-          if (row.status === 'Cancelled') return { missing, review };
-          if (!hasText(row.transporter_name)) missing.push('transporter_name');
-          if (!hasText(row.driver_mobile)) missing.push('driver_mobile');
-          else if (!isValidIndianPhone(row.driver_mobile)) review.push('invalid_mobile');
-          if (!(Number(row.quantity) > 0)) missing.push('quantity');
-          return { missing, review };
-        },
-        rowLabel: (r) => `${r.transporter_name || 'Dispatch'} (${r.driver_mobile || 'No mobile'})`,
-      },
-      {
-        id: 'oa-reports',
-        name: 'Demand & Dispatch Reports',
-        route: '/demand-control-tower',
-        table: 'requirements',
-        select: 'id, status, expected_date',
-        limit: 1000,
-        description: 'Requirement pipeline & overdue tracking.',
-        validateRow: (row) => {
-          const missing = [];
-          if (!hasText(row.status)) missing.push('status');
-          return { missing, review: [] };
-        },
-        rowLabel: (r) => r.id,
+        rowLabel: (r) => r.version_name || r.id,
       },
     ],
   },
   {
     id: 'labour-hisaab',
     name: 'Labour Hisaab',
-    description: 'Labour records, wages, payments and reports.',
+    description: 'Labour records, wages, payments, approvals and sync.',
     accentColor: '#D97706',
     accentBg: '#FEF3C7',
+    isCore: false,
     modules: [
       {
         id: 'lh-labourers',
@@ -311,7 +300,7 @@ export const APP_CATALOG = [
       },
       {
         id: 'lh-entries',
-        name: 'Daily Labour Entries',
+        name: 'Daily Work Entries',
         route: '/labour-hisaab',
         table: 'daily_work_entries',
         select: 'id, work_date, work_type, calculated_labour_amount',
@@ -321,7 +310,11 @@ export const APP_CATALOG = [
           const missing = [];
           if (!row.work_date) missing.push('work_date');
           if (!hasText(row.work_type)) missing.push('work_type');
-          if (row.calculated_labour_amount === null || row.calculated_labour_amount === undefined || Number(row.calculated_labour_amount) < 0) {
+          if (
+            row.calculated_labour_amount === null ||
+            row.calculated_labour_amount === undefined ||
+            Number(row.calculated_labour_amount) < 0
+          ) {
             missing.push('calculated_labour_amount');
           }
           return { missing, review: [] };
@@ -330,7 +323,7 @@ export const APP_CATALOG = [
       },
       {
         id: 'lh-attendance',
-        name: 'Attendance and Status',
+        name: 'Daily Labour Attendance & Status',
         route: '/labour-hisaab',
         table: 'labour_daily_labourer_status',
         select: 'id, work_date, labourer_id, is_active',
@@ -380,7 +373,7 @@ export const APP_CATALOG = [
       },
       {
         id: 'lh-approvals',
-        name: 'Approvals',
+        name: 'Approvals Queue',
         route: '/labour-hisaab/approvals',
         table: 'labour_daily_registers',
         select: 'id, work_date, status',
@@ -395,33 +388,19 @@ export const APP_CATALOG = [
         },
         rowLabel: (r) => `${r.work_date || 'No date'} (${r.status || 'Unknown'})`,
       },
-      {
-        id: 'lh-reports',
-        name: 'Reports & CRM Synchronisation',
-        route: '/labour-hisaab',
-        table: 'daily_work_entries',
-        select: 'id, work_date, calculated_labour_amount',
-        limit: 500,
-        description: 'Period worker ledger and CRM synchronization health.',
-        validateRow: (row) => {
-          const missing = [];
-          if (!row.work_date) missing.push('work_date');
-          return { missing, review: [] };
-        },
-        rowLabel: (r) => r.work_date || r.id,
-      },
     ],
   },
   {
     id: 'website-cms',
     name: 'Website & CMS',
-    description: 'Website content, products, banners and enquiries.',
+    description: 'Unified public website, product catalog, research library and leads.',
     accentColor: '#7C3AED',
     accentBg: '#EDE9FE',
+    isCore: false,
     modules: [
       {
         id: 'wc-pages',
-        name: 'Website Pages',
+        name: 'Page Sections',
         route: '/website-cms',
         table: 'website_site_sections',
         select: 'section_key, title, is_published',
@@ -439,7 +418,7 @@ export const APP_CATALOG = [
       },
       {
         id: 'wc-products',
-        name: 'Product Information',
+        name: 'Website Product Catalog',
         route: '/website-cms',
         table: 'website_products',
         select: 'id, name, slug, status',
@@ -456,24 +435,26 @@ export const APP_CATALOG = [
         rowLabel: (r) => r.name || r.slug || r.id,
       },
       {
-        id: 'wc-banners',
-        name: 'Banners and Advertisements',
+        id: 'wc-articles',
+        name: 'Knowledge & Research Library',
         route: '/website-cms',
-        table: 'website_site_settings',
-        select: 'setting_key, setting_value, setting_group',
-        limit: 100,
-        description: 'Announcement banner and brand settings.',
-        filterRows: (rows) => rows.filter(r => ['announcement_text', 'brand_name', 'brand_tagline'].includes(r.setting_key)),
+        table: 'website_knowledge_articles',
+        select: 'id, title, category, status',
+        limit: 200,
+        description: 'Published farmer research and knowledge articles.',
         validateRow: (row) => {
           const missing = [];
-          if (!hasText(row.setting_value)) missing.push('setting_value');
-          return { missing, review: [] };
+          const review = [];
+          if (!hasText(row.title)) missing.push('title');
+          if (!hasText(row.category)) missing.push('category');
+          if (row.status !== 'published') review.push('not_published');
+          return { missing, review };
         },
-        rowLabel: (r) => r.setting_key,
+        rowLabel: (r) => r.title || r.id,
       },
       {
         id: 'wc-leads',
-        name: 'Enquiries and Leads',
+        name: 'Website Leads & Enquiries',
         route: '/leads',
         table: 'website_leads',
         select: 'id, name, phone, status',
@@ -491,13 +472,14 @@ export const APP_CATALOG = [
       },
       {
         id: 'wc-contact',
-        name: 'Contact Information',
+        name: 'Site Settings & Contact Info',
         route: '/website-cms',
         table: 'website_site_settings',
         select: 'setting_key, setting_value, setting_group',
         limit: 100,
         description: 'Public phone, WhatsApp, email, and postal address.',
-        filterRows: (rows) => rows.filter(r => ['phone_number', 'whatsapp_number', 'public_email', 'postal_address'].includes(r.setting_key)),
+        filterRows: (rows) =>
+          rows.filter((r) => ['phone_number', 'whatsapp_number', 'public_email', 'postal_address'].includes(r.setting_key)),
         validateRow: (row) => {
           const missing = [];
           if (!hasText(row.setting_value)) missing.push('setting_value');
@@ -507,13 +489,13 @@ export const APP_CATALOG = [
       },
       {
         id: 'wc-seo',
-        name: 'SEO Information',
+        name: 'Navigation & SEO',
         route: '/website-cms',
         table: 'website_site_settings',
         select: 'setting_key, setting_value, setting_group',
         limit: 100,
         description: 'Meta title and meta description for search engines.',
-        filterRows: (rows) => rows.filter(r => ['meta_title', 'meta_description'].includes(r.setting_key)),
+        filterRows: (rows) => rows.filter((r) => ['meta_title', 'meta_description'].includes(r.setting_key)),
         validateRow: (row) => {
           const missing = [];
           if (!hasText(row.setting_value)) missing.push('setting_value');
@@ -522,6 +504,220 @@ export const APP_CATALOG = [
         rowLabel: (r) => r.setting_key,
       },
     ],
+  },
+  {
+    id: 'crm-core',
+    name: 'Shubh Labh CRM Core',
+    description: 'Central business management system & authoritative shared masters.',
+    accentColor: '#0D9488',
+    accentBg: '#CCFBF1',
+    isCore: true,
+    modules: [
+      {
+        id: 'core-customers',
+        name: 'Customer Master',
+        route: '/customers',
+        table: 'v_customer_master',
+        select: 'id, name, phone, mobile, city',
+        limit: 1000,
+        description: 'Authoritative customer records with name, valid 10-digit mobile, and city.',
+        validateRow: (row) => {
+          const missing = [];
+          const review = [];
+          if (!hasText(row.name)) missing.push('name');
+          const ph = row.mobile || row.phone;
+          if (!hasText(ph)) missing.push('mobile');
+          else if (!isValidIndianPhone(ph)) review.push('invalid_mobile');
+          if (!hasText(row.city)) missing.push('city');
+          return { missing, review };
+        },
+        rowLabel: (r) => r.name || r.id,
+      },
+      {
+        id: 'core-products',
+        name: 'Product Master',
+        route: '/website-cms',
+        table: 'website_product_categories',
+        select: 'id, name, slug',
+        limit: 200,
+        description: 'Product categories and core catalog structure shared across CRM and apps.',
+        validateRow: (row) => {
+          const missing = [];
+          if (!hasText(row.name)) missing.push('name');
+          if (!hasText(row.slug)) missing.push('slug');
+          return { missing, review: [] };
+        },
+        rowLabel: (r) => r.name || r.slug || r.id,
+      },
+      {
+        id: 'core-raw-materials',
+        name: 'Raw Material Master & Prices',
+        route: '/raw-material-prices',
+        table: 'raw_material_master',
+        select: 'id, name, unit, is_active',
+        limit: 300,
+        description: 'Raw material definitions with name and measurement unit.',
+        validateRow: (row) => {
+          const missing = [];
+          if (!hasText(row.name)) missing.push('name');
+          if (!hasText(row.unit)) missing.push('unit');
+          return { missing, review: [] };
+        },
+        rowLabel: (r) => r.name || r.id,
+      },
+      {
+        id: 'core-requirements',
+        name: 'Requirements and Orders',
+        route: '/requirements',
+        table: 'requirements',
+        select: 'id, customer_name, party_id, quantity, status',
+        limit: 1000,
+        description: 'Central order & requirement pipeline shared across CRM, Field Assist, and Order App.',
+        validateRow: (row) => {
+          const missing = [];
+          if (!row.party_id && !hasText(row.customer_name)) missing.push('customer');
+          if (!(Number(row.quantity) > 0)) missing.push('quantity');
+          if (!hasText(row.status)) missing.push('status');
+          return { missing, review: [] };
+        },
+        rowLabel: (r) => `${r.customer_name || 'Order'} (${r.quantity || 0})`,
+      },
+      {
+        id: 'core-dispatches',
+        name: 'Dispatches and Transporters',
+        route: '/dispatches',
+        table: 'requirement_dispatches',
+        select: 'id, requirement_id, transporter_name, driver_mobile, quantity, status',
+        limit: 1000,
+        description: 'Dispatched orders with transporter name, valid mobile, and quantity.',
+        validateRow: (row) => {
+          const missing = [];
+          const review = [];
+          if (row.status === 'Cancelled') return { missing, review };
+          if (!hasText(row.transporter_name)) missing.push('transporter_name');
+          if (!hasText(row.driver_mobile)) missing.push('driver_mobile');
+          else if (!isValidIndianPhone(row.driver_mobile)) review.push('invalid_mobile');
+          if (!(Number(row.quantity) > 0)) missing.push('quantity');
+          return { missing, review };
+        },
+        rowLabel: (r) => `${r.transporter_name || 'Dispatch'} (${r.driver_mobile || 'No mobile'})`,
+      },
+      {
+        id: 'core-transporters',
+        name: 'Transporter Directory',
+        route: '/logistics',
+        table: 'transporter_metadata',
+        select: 'transporter_name, contact_number, is_fraud',
+        limit: 500,
+        description: 'Transporter directory with valid 10-digit contact numbers.',
+        validateRow: (row) => {
+          const missing = [];
+          const review = [];
+          if (!hasText(row.transporter_name)) missing.push('transporter_name');
+          if (!hasText(row.contact_number)) missing.push('contact_number');
+          else if (!isValidIndianPhone(row.contact_number)) review.push('invalid_contact');
+          if (row.is_fraud) review.push('flagged_fraud');
+          return { missing, review };
+        },
+        rowLabel: (r) => r.transporter_name || 'Unnamed Transporter',
+      },
+      {
+        id: 'core-data-quality',
+        name: 'Tally Data Import & Quality',
+        route: '/data/quality',
+        table: 'v_data_quality_issues',
+        select: 'id, issue_type',
+        limit: 500,
+        description: 'Tally ledger/voucher import hygiene and unresolved data quality flags.',
+        validateRow: (row) => {
+          const review = [];
+          if (row.issue_type) review.push(row.issue_type);
+          return { missing: [], review };
+        },
+        rowLabel: (r) => r.issue_type || String(r.id || ''),
+      },
+      {
+        id: 'core-control-room',
+        name: 'Operations Control Room',
+        route: '/control-room',
+        table: 'payments',
+        select: 'id, party_id, amount, status',
+        limit: 500,
+        description: 'Payment collections and operations control readiness.',
+        validateRow: (row) => {
+          const missing = [];
+          if (!row.party_id) missing.push('party_id');
+          if (!(Number(row.amount) > 0)) missing.push('amount');
+          return { missing, review: [] };
+        },
+        rowLabel: (r) => `Payment ${String(r.id || '').slice(0, 8)} (₹${r.amount || 0})`,
+      },
+    ],
+  },
+];
+
+/**
+ * External integrations inventory (connection-health indicators only — never data completeness %).
+ */
+export const EXTERNAL_INTEGRATIONS = [
+  {
+    id: 'int-supabase',
+    name: 'Supabase',
+    category: 'Backend, Auth, Realtime & Storage',
+    status: INTEGRATION_STATUS.NOT_VERIFIED,
+    detail: 'Verified at runtime via read-only query.',
+  },
+  {
+    id: 'int-whatsapp',
+    name: 'WhatsApp Business API',
+    category: 'Webhook & Owner Notifications',
+    status: INTEGRATION_STATUS.NOT_VERIFIED,
+    detail: 'Edge Function secrets (WHATSAPP_API_URL / META_VERIFY_TOKEN) are server-side.',
+  },
+  {
+    id: 'int-fcm',
+    name: 'Firebase Cloud Messaging',
+    category: 'Push Notifications (Calling)',
+    status: INTEGRATION_STATUS.NOT_VERIFIED,
+    detail: 'notify-incoming-call configured; send-fcm-notification missing in functions.',
+  },
+  {
+    id: 'int-tally',
+    name: 'Tally ERP',
+    category: 'Ledger & Voucher Sync',
+    status: INTEGRATION_STATUS.MANUAL,
+    detail: 'Manual CSV/XLS/PDF import via /data/import.',
+  },
+  {
+    id: 'int-open-meteo',
+    name: 'Open-Meteo',
+    category: 'Weather Forecast API',
+    status: INTEGRATION_STATUS.CLIENT_ONLY,
+    detail: 'Client-side REST forecast inside Shubh Labh Order App.',
+  },
+];
+
+/**
+ * Planned & legacy systems (strictly excluded from active app completion %).
+ */
+export const PLANNED_LEGACY_SYSTEMS = [
+  {
+    id: 'pl-production',
+    name: 'Production Batch Management',
+    classification: 'Planned / Incomplete',
+    detail: 'Migration 260_sprint_SL_PRODUCTION_STATUS_01.sql exists; no connected production_batches UI.',
+  },
+  {
+    id: 'pl-php-cms',
+    name: 'ShubhLabhWebsite PHP CMS',
+    classification: 'Legacy / External Hosting Unverified',
+    detail: 'Standalone PHP/MySQL admin in ShubhLabhWebsite/public/admin/; superseded by CRM Website CMS.',
+  },
+  {
+    id: 'pl-mobile-proto',
+    name: 'Old Mobile Prototype (mobile/)',
+    classification: 'Superseded',
+    detail: 'Earlier com.anonymous.mobile Expo prototype replaced by mobileFieldStaff (Field Assist).',
   },
 ];
 
@@ -550,9 +746,7 @@ export function assessModuleRecords({ moduleDef, rows = null, error = null }) {
     };
   }
 
-  const scopedRows = typeof moduleDef.filterRows === 'function'
-    ? moduleDef.filterRows(rows || [])
-    : (rows || []);
+  const scopedRows = typeof moduleDef.filterRows === 'function' ? moduleDef.filterRows(rows || []) : rows || [];
 
   if (scopedRows.length === 0) {
     return {
@@ -598,9 +792,7 @@ export function assessModuleRecords({ moduleDef, rows = null, error = null }) {
     }
   }
 
-  const completenessPct = totalMandatoryChecks > 0
-    ? Math.round((passedChecks / totalMandatoryChecks) * 100)
-    : 0;
+  const completenessPct = totalMandatoryChecks > 0 ? Math.round((passedChecks / totalMandatoryChecks) * 100) : 0;
 
   let status = MODULE_STATUS.COMPLETE;
   let issueSummary = `All ${scopedRows.length} checked records pass mandatory validation.`;
@@ -633,15 +825,16 @@ export function assessModuleRecords({ moduleDef, rows = null, error = null }) {
  */
 export function computeAppSummary(appDef, assessedModules = []) {
   const totalModules = assessedModules.length;
-  const completeModules = assessedModules.filter(m => m.status === MODULE_STATUS.COMPLETE).length;
-  const incompleteModules = assessedModules.filter(m => m.status === MODULE_STATUS.INCOMPLETE).length;
-  const needsReviewModules = assessedModules.filter(m => m.status === MODULE_STATUS.NEEDS_REVIEW).length;
-  const notConnectedModules = assessedModules.filter(m => m.status === MODULE_STATUS.NOT_CONNECTED).length;
+  const completeModules = assessedModules.filter((m) => m.status === MODULE_STATUS.COMPLETE).length;
+  const incompleteModules = assessedModules.filter((m) => m.status === MODULE_STATUS.INCOMPLETE).length;
+  const needsReviewModules = assessedModules.filter((m) => m.status === MODULE_STATUS.NEEDS_REVIEW).length;
+  const notConnectedModules = assessedModules.filter((m) => m.status === MODULE_STATUS.NOT_CONNECTED).length;
 
-  const assessedWithPct = assessedModules.filter(m => typeof m.completenessPct === 'number');
-  const completenessPct = assessedWithPct.length > 0
-    ? Math.round(assessedWithPct.reduce((s, m) => s + m.completenessPct, 0) / assessedWithPct.length)
-    : null;
+  const assessedWithPct = assessedModules.filter((m) => typeof m.completenessPct === 'number');
+  const completenessPct =
+    assessedWithPct.length > 0
+      ? Math.round(assessedWithPct.reduce((s, m) => s + m.completenessPct, 0) / assessedWithPct.length)
+      : null;
 
   return {
     ...appDef,
@@ -659,11 +852,8 @@ export function computeAppSummary(appDef, assessedModules = []) {
  * Fetches live read-only assessment from Supabase (deduplicating table queries).
  */
 export async function fetchAppExplorerAssessment(supabase, targetAppId = null) {
-  const appsToAssess = targetAppId
-    ? APP_CATALOG.filter(a => a.id === targetAppId)
-    : APP_CATALOG;
+  const appsToAssess = targetAppId ? APP_CATALOG.filter((a) => a.id === targetAppId) : APP_CATALOG;
 
-  // Deduplicate table queries across modules
   const tableSpecs = new Map();
   for (const app of appsToAssess) {
     for (const mod of app.modules) {
@@ -678,10 +868,7 @@ export async function fetchAppExplorerAssessment(supabase, targetAppId = null) {
   await Promise.all(
     [...tableSpecs.values()].map(async (spec) => {
       try {
-        const { data, error } = await supabase
-          .from(spec.table)
-          .select(spec.select)
-          .limit(spec.limit);
+        const { data, error } = await supabase.from(spec.table).select(spec.select).limit(spec.limit);
         tableResults.set(spec.table, { rows: data || [], error: error || null });
       } catch (err) {
         tableResults.set(spec.table, { rows: [], error: err });
@@ -689,8 +876,8 @@ export async function fetchAppExplorerAssessment(supabase, targetAppId = null) {
     })
   );
 
-  return appsToAssess.map(app => {
-    const assessedModules = app.modules.map(mod => {
+  return appsToAssess.map((app) => {
+    const assessedModules = app.modules.map((mod) => {
       if (!mod.table) {
         return assessModuleRecords({ moduleDef: mod, rows: null, error: null });
       }
@@ -699,4 +886,31 @@ export async function fetchAppExplorerAssessment(supabase, targetAppId = null) {
     });
     return computeAppSummary(app, assessedModules);
   });
+}
+
+/**
+ * Checks live Supabase connectivity for External Integrations without fabricating server-side secret status.
+ */
+export async function fetchExternalIntegrations(supabase) {
+  let supabaseStatus = INTEGRATION_STATUS.UNREACHABLE;
+  let supabaseDetail = 'Could not reach Supabase.';
+  try {
+    const { error } = await supabase.from('app_users').select('id').limit(1);
+    if (!error) {
+      supabaseStatus = INTEGRATION_STATUS.CONNECTED;
+      supabaseDetail = 'Authenticated read-only query succeeded.';
+    } else {
+      supabaseStatus = INTEGRATION_STATUS.DEGRADED;
+      supabaseDetail = error.message || 'Query returned an error.';
+    }
+  } catch (err) {
+    supabaseStatus = INTEGRATION_STATUS.UNREACHABLE;
+    supabaseDetail = err?.message || 'Connection failed.';
+  }
+
+  return EXTERNAL_INTEGRATIONS.map((item) =>
+    item.id === 'int-supabase'
+      ? { ...item, status: supabaseStatus, detail: supabaseDetail }
+      : item
+  );
 }
