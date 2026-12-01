@@ -6,7 +6,7 @@
 // 3. [सारांश]: Consolidated Daily Labour Ledger with per-labourer balances (supporting negative balances),
 //    itemized work entries, payment logs, and service expense deductions
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   View,
   Text,
@@ -34,6 +34,7 @@ import {
 } from 'lucide-react-native';
 import theme from '../constants/theme';
 import { useLabourHisaab } from '../context/LabourHisaabContext';
+import { distributeDayWorkAllocation } from '../utils/calculations';
 import { formatRupees } from '../utils/shareWhatsApp';
 import { formatHindiDate } from '../utils/dates';
 
@@ -44,12 +45,23 @@ export default function DailyPaymentScreen({ route, navigation }) {
     selectedDate,
     setSelectedDate,
     labourers,
+    serviceExpenses,
     addBulkPayments,
     addServiceExpense,
+    upsertDailyCategoryExpense,
     deletePayment,
     deleteServiceExpense,
     deleteWorkEntry,
     getDailyLedger,
+    setDailyLabourSelection,
+    isLabourerActiveOnDate,
+    pendingDayStatusSyncCount,
+    dayStatusSyncQueue,
+    syncStatus,
+    isOnline,
+    checkConnectivity,
+    syncNow,
+    retryFailedSync,
   } = useLabourHisaab();
 
   const [activeTab, setActiveTab] = useState(initialTab); // 'labour_payment' | 'expenses' | 'summary'
@@ -64,18 +76,42 @@ export default function DailyPaymentScreen({ route, navigation }) {
     { id: 'LH_LAB_006', name: 'आदित्य', checked: false, amount: '0' },
   ]);
 
-  // Tab 1 quick expenses
-  const [foodExpense, setFoodExpense] = useState('300');
-  const [teaExpense, setTeaExpense] = useState('60');
+  // Tab 1 quick expenses (LH-DAILY-EXPENSE-DEFAULT-ZERO-01: default ₹0 on any new date)
+  const [foodExpense, setFoodExpense] = useState('0');
+  const [teaExpense, setTeaExpense] = useState('0');
   const [transportExpense, setTransportExpense] = useState('0');
 
-  // Tab 2 (Dedicated Expenses) state
+  // Tab 2 (Dedicated Expenses) state (default ₹0)
   const [expCategory, setExpCategory] = useState('tea_breakfast');
   const [expName, setExpName] = useState('चाय नाश्ता');
-  const [expAmount, setExpAmount] = useState('150');
+  const [expAmount, setExpAmount] = useState('0');
   const [expDescription, setExpDescription] = useState('');
   const [expAllocationType, setExpAllocationType] = useState('contractor_expense'); // 'contractor_expense' | 'individual' | 'group'
   const [expSelectedLabourers, setExpSelectedLabourers] = useState([]);
+
+  // Sync quick-expense inputs from saved records for selectedDate (default ₹0 when none saved)
+  useEffect(() => {
+    const dayExps = (serviceExpenses || []).filter(
+      e => String(e.date || '').slice(0, 10) === selectedDate
+    );
+    const sumCat = (cat) =>
+      dayExps
+        .filter(e => e.category === cat)
+        .reduce((s, e) => s + (Number(e.amount) || 0), 0);
+
+    const fAmt = sumCat('food_meals');
+    const tAmt = sumCat('tea_breakfast');
+    const trAmt = sumCat('transportation');
+
+    setFoodExpense(fAmt > 0 ? String(fAmt) : '0');
+    setTeaExpense(tAmt > 0 ? String(tAmt) : '0');
+    setTransportExpense(trAmt > 0 ? String(trAmt) : '0');
+  }, [selectedDate, serviceExpenses]);
+
+  useEffect(() => {
+    setExpAmount('0');
+    setExpDescription('');
+  }, [selectedDate]);
 
   // Date Navigation
   const handlePrevDay = () => {
@@ -142,6 +178,97 @@ export default function DailyPaymentScreen({ route, navigation }) {
     return getDailyLedger(selectedDate);
   }, [selectedDate, getDailyLedger]);
 
+  // Tab 3 (सारांश): Date-wise Labour Selection & Equal Distribution State
+  const [isSavingSelection, setIsSavingSelection] = useState(false);
+
+  const eligibleSummaryLabourers = useMemo(() => {
+    return (Array.isArray(labourers) ? labourers : []).filter(lab => {
+      if (!lab) return false;
+      const joinDate = lab.joinDate || lab.join_date || lab.joining_date;
+      if (joinDate && selectedDate && joinDate > selectedDate) return false;
+      return true;
+    });
+  }, [labourers, selectedDate]);
+
+  const selectedSummaryIds = useMemo(() => {
+    return eligibleSummaryLabourers
+      .filter(lab => (typeof isLabourerActiveOnDate === 'function' ? isLabourerActiveOnDate(lab.id, selectedDate) : lab.isActive !== false))
+      .map(lab => lab.id);
+  }, [eligibleSummaryLabourers, selectedDate, isLabourerActiveOnDate]);
+
+  const summaryDailyWagePool = Number(dailyLedger?.totalLabourEarned) || 0;
+
+  const summaryAllocationsMap = useMemo(() => {
+    const allocs = distributeDayWorkAllocation(
+      summaryDailyWagePool,
+      eligibleSummaryLabourers.map(l => l.id),
+      selectedSummaryIds
+    );
+    return Object.fromEntries(allocs.map(a => [a.labourerId, a.allocatedAmount]));
+  }, [summaryDailyWagePool, eligibleSummaryLabourers, selectedSummaryIds]);
+
+  const summarySelectedCount = selectedSummaryIds.length;
+  const summaryPerLabourerShare = summarySelectedCount > 0 && summaryDailyWagePool > 0
+    ? Math.round((summaryDailyWagePool / summarySelectedCount) * 100) / 100
+    : 0;
+  const summaryDistributedAmount = useMemo(() => {
+    const sum = selectedSummaryIds.reduce((acc, id) => acc + (Number(summaryAllocationsMap[id]) || 0), 0);
+    return Math.round(sum * 100) / 100;
+  }, [selectedSummaryIds, summaryAllocationsMap]);
+
+  const allSummarySelected = eligibleSummaryLabourers.length > 0 && summarySelectedCount === eligibleSummaryLabourers.length;
+
+  const handleToggleSummaryLabourer = async (labourerId) => {
+    if (typeof setDailyLabourSelection !== 'function') return;
+    const isCurrentlySelected = selectedSummaryIds.includes(labourerId);
+    const nextIds = isCurrentlySelected
+      ? selectedSummaryIds.filter(id => id !== labourerId)
+      : [...selectedSummaryIds, labourerId];
+    try {
+      await setDailyLabourSelection(selectedDate, nextIds, {
+        reason: isCurrentlySelected ? 'Unchecked in Summary tab' : 'Checked in Summary tab',
+      });
+    } catch (err) {
+      Alert.alert('त्रुटि', err?.message || 'मजदूर चयन सेव करने में त्रुटि हुई।');
+    }
+  };
+
+  const handleToggleSummarySelectAll = async () => {
+    if (typeof setDailyLabourSelection !== 'function') return;
+    const nextIds = allSummarySelected ? [] : eligibleSummaryLabourers.map(l => l.id);
+    try {
+      await setDailyLabourSelection(selectedDate, nextIds, {
+        reason: allSummarySelected ? 'Deselect All in Summary tab' : 'Select All in Summary tab',
+      });
+    } catch (err) {
+      Alert.alert('त्रुटि', err?.message || 'सभी मजदूर चयन अपडेट करने में त्रुटि हुई।');
+    }
+  };
+
+  const handleSaveSummaryDistribution = async () => {
+    if (summarySelectedCount === 0) {
+      Alert.alert('सूचना', 'कृपया कम से कम एक मजदूर चुनें।');
+      return;
+    }
+    setIsSavingSelection(true);
+    try {
+      const res = await setDailyLabourSelection(selectedDate, selectedSummaryIds, {
+        reason: 'Final distribution confirmed in Summary tab',
+      });
+      if (typeof syncNow === 'function') {
+        await syncNow().catch(() => {});
+      }
+      Alert.alert(
+        'वितरण सेव हो गया ✅',
+        `${formatRupees(summaryDistributedAmount)} को ${summarySelectedCount} मजदूरों में समान रूप से बाँट दिया गया।\n${res?.syncedToDb ? 'डेटाबेस में सुरक्षित (Saved to database)' : 'फ़ोन पर सुरक्षित (ऑनलाइन होने पर सिंक होगा)'}`
+      );
+    } catch (err) {
+      Alert.alert('त्रुटि', err?.message || 'वितरण सेव करने में त्रुटि हुई।');
+    } finally {
+      setIsSavingSelection(false);
+    }
+  };
+
   // Save handler for Tab 1
   const handleSaveTab1 = () => {
     const paymentsToSave = labourerPayments
@@ -160,29 +287,39 @@ export default function DailyPaymentScreen({ route, navigation }) {
       });
     }
 
-    if (Number(foodExpense) > 0) {
-      addServiceExpense({
-        date: selectedDate,
-        category: 'food_meals',
-        expenseName: 'खाना (6 मजदूर)',
-        amount: Number(foodExpense),
-        description: 'दोपहर भोजन',
-        allocationType: 'group',
-        allocatedLabourerIds: ['LH_LAB_001', 'LH_LAB_002', 'LH_LAB_003', 'LH_LAB_004', 'LH_LAB_005', 'LH_LAB_006'],
-      });
-    }
+    const activeIdsForFood = eligibleSummaryLabourers
+      .filter(l => (typeof isLabourerActiveOnDate === 'function' ? isLabourerActiveOnDate(l.id, selectedDate) : l.isActive !== false))
+      .map(l => l.id);
 
-    if (Number(teaExpense) > 0) {
-      addServiceExpense({
-        date: selectedDate,
-        category: 'tea_breakfast',
-        expenseName: 'चाय नाश्ता',
-        amount: Number(teaExpense),
-        description: 'शाम की चाय',
-        allocationType: 'contractor_expense',
-        allocatedLabourerIds: [],
-      });
-    }
+    upsertDailyCategoryExpense({
+      date: selectedDate,
+      category: 'food_meals',
+      expenseName: 'खाना / भोजन',
+      amount: Number(foodExpense) || 0,
+      description: 'दैनिक भोजन',
+      allocationType: activeIdsForFood.length > 0 ? 'group' : 'contractor_expense',
+      allocatedLabourerIds: activeIdsForFood,
+    });
+
+    upsertDailyCategoryExpense({
+      date: selectedDate,
+      category: 'tea_breakfast',
+      expenseName: 'चाय नाश्ता',
+      amount: Number(teaExpense) || 0,
+      description: 'शाम की चाय',
+      allocationType: 'contractor_expense',
+      allocatedLabourerIds: [],
+    });
+
+    upsertDailyCategoryExpense({
+      date: selectedDate,
+      category: 'transportation',
+      expenseName: 'आवागमन / ट्रांसपोर्ट',
+      amount: Number(transportExpense) || 0,
+      description: 'आवागमन सेवा',
+      allocationType: 'contractor_expense',
+      allocatedLabourerIds: [],
+    });
 
     Alert.alert(
       'सफलतापूर्वक सुरक्षित',
@@ -213,11 +350,59 @@ export default function DailyPaymentScreen({ route, navigation }) {
       allocatedLabourerIds: expAllocationType === 'contractor_expense' ? [] : expSelectedLabourers,
     });
 
+    setExpAmount('0');
+    setExpDescription('');
+
     Alert.alert(
       'सेवा खर्च दर्ज',
       `${expName} (₹ ${amt.toLocaleString('en-IN')}) दर्ज कर दिया गया है।`,
       [{ text: 'ठीक है', onPress: () => setActiveTab('summary') }]
     );
+  };
+
+  const failedWorkEntries = Array.isArray(syncStatus?.failed) ? syncStatus.failed : [];
+  const hasFailedSyncItems = (dayStatusSyncQueue || []).some(q => q.status === 'failed') || failedWorkEntries.length > 0;
+  const totalPendingSyncCount = (dayStatusSyncQueue?.length || pendingDayStatusSyncCount || 0) + (syncStatus?.pending || 0);
+  const [isManualSyncing, setIsManualSyncing] = useState(false);
+
+  const handleManualSyncNow = async () => {
+    if (isManualSyncing || syncStatus?.running) return;
+    setIsManualSyncing(true);
+    try {
+      const online = typeof checkConnectivity === 'function' ? await checkConnectivity() : true;
+      if (!online) {
+        Alert.alert('इंटरनेट उपलब्ध नहीं', 'कृपया इंटरनेट कनेक्शन जांचें और दोबारा प्रयास करें।');
+        return;
+      }
+      if (typeof syncNow === 'function') {
+        await syncNow();
+      }
+    } catch (err) {
+      Alert.alert('सिंक त्रुटि', err?.message || 'डेटाबेस से सिंक करने में त्रुटि हुई।');
+    } finally {
+      setIsManualSyncing(false);
+    }
+  };
+
+  const handleRetryFailedSync = async () => {
+    if (isManualSyncing || syncStatus?.running) return;
+    setIsManualSyncing(true);
+    try {
+      const online = typeof checkConnectivity === 'function' ? await checkConnectivity() : true;
+      if (!online) {
+        Alert.alert('इंटरनेट उपलब्ध नहीं', 'कृपया इंटरनेट कनेक्शन जांचें और दोबारा प्रयास करें।');
+        return;
+      }
+      if (typeof retryFailedSync === 'function') {
+        await retryFailedSync();
+      } else if (typeof syncNow === 'function') {
+        await syncNow();
+      }
+    } catch (err) {
+      Alert.alert('सिंक त्रुटि', err?.message || 'विफल रिकॉर्ड दोबारा भेजने में त्रुटि हुई।');
+    } finally {
+      setIsManualSyncing(false);
+    }
   };
 
   return (
@@ -373,7 +558,7 @@ export default function DailyPaymentScreen({ route, navigation }) {
                     <View style={[styles.expenseIconWrap, { backgroundColor: '#FFF2E6' }]}>
                       <Utensils size={16} color="#EE5A00" />
                     </View>
-                    <Text style={styles.expenseLabel}>खाना (6 मजदूर)</Text>
+                    <Text style={styles.expenseLabel}>खाना / भोजन</Text>
                   </View>
                   <View style={styles.expenseInputWrap}>
                     <Text style={styles.rupeeSign}>₹</Text>
@@ -550,8 +735,8 @@ export default function DailyPaymentScreen({ route, navigation }) {
               <View style={styles.labourersSelectBox}>
                 <Text style={styles.fieldLabel}>कटौती हेतु मजदूर चुनें:</Text>
                 <View style={styles.labourerCheckRow}>
-                  {labourers.filter(l => l.isActive).map(lab => {
-                    const isSel = expSelectedLabourers.includes(lab.id);
+                  {(Array.isArray(labourers) ? labourers : []).filter(l => l && l.isActive).map(lab => {
+                    const isSel = (expSelectedLabourers || []).includes(lab.id);
                     return (
                       <TouchableOpacity
                         key={lab.id}
@@ -584,42 +769,249 @@ export default function DailyPaymentScreen({ route, navigation }) {
         )}
 
         {/* ========================================================= */}
-        {/* TAB 3: सारांश (CONSOLIDATED DAILY LABOUR LEDGER) */}
+        {/* TAB 3: सारांश (CONSOLIDATED DAILY LABOUR LEDGER & SELECTION) */}
         {/* ========================================================= */}
         {activeTab === 'summary' && (
           <View style={styles.ledgerContainer}>
-            {/* Daily Overview KPI Strip */}
-            <View style={styles.ledgerKpiRow}>
-              <View style={styles.ledgerKpiBox}>
-                <Text style={styles.kpiLabelSmall}>कुल मजदूरी</Text>
-                <Text style={[styles.kpiValueSmall, { color: '#137A38' }]}>
-                  {formatRupees(dailyLedger.totalLabourEarned)}
-                </Text>
+            {/* Main Summary & Selection Card matching UI Reference */}
+            <View style={styles.selectionOuterCard}>
+              <Text style={styles.selectionOuterTitle}>दैनिक सारांश – मजदूर चयन और वितरण</Text>
+
+              {/* 4 Summary Cards */}
+              <View style={styles.ledgerKpiRow}>
+                <View style={styles.ledgerKpiBox}>
+                  <Text style={styles.kpiLabelSmall}>कुल मजदूरी</Text>
+                  <Text style={[styles.kpiValueSmall, { color: '#137A38' }]}>
+                    {formatRupees(summaryDailyWagePool)}
+                  </Text>
+                </View>
+                <View style={styles.ledgerKpiBox}>
+                  <Text style={styles.kpiLabelSmall}>चयनित मजदूर</Text>
+                  <Text style={[styles.kpiValueSmall, { color: '#2563EB' }]}>
+                    {summarySelectedCount}
+                  </Text>
+                </View>
+                <View style={styles.ledgerKpiBox}>
+                  <Text style={styles.kpiLabelSmall}>प्रति मजदूर</Text>
+                  <Text style={[styles.kpiValueSmall, { color: '#137A38' }]}>
+                    {formatRupees(summaryPerLabourerShare)}
+                  </Text>
+                </View>
+                <View style={styles.ledgerKpiBox}>
+                  <Text style={styles.kpiLabelSmall}>वितरित राशि</Text>
+                  <Text style={[styles.kpiValueSmall, { color: '#137A38' }]}>
+                    {formatRupees(summaryDistributedAmount)}
+                  </Text>
+                </View>
               </View>
-              <View style={styles.ledgerKpiBox}>
-                <Text style={styles.kpiLabelSmall}>कुल भुगतान</Text>
-                <Text style={[styles.kpiValueSmall, { color: '#2563EB' }]}>
-                  {formatRupees(dailyLedger.totalPayments)}
-                </Text>
-              </View>
-              <View style={styles.ledgerKpiBox}>
-                <Text style={styles.kpiLabelSmall}>सेवा खर्च</Text>
-                <Text style={[styles.kpiValueSmall, { color: '#D97706' }]}>
-                  {formatRupees(dailyLedger.totalServiceExpenses)}
-                </Text>
-              </View>
-              <View style={styles.ledgerKpiBox}>
-                <Text style={styles.kpiLabelSmall}>बकाया शेष</Text>
-                <Text
-                  style={[
-                    styles.kpiValueSmall,
-                    { color: dailyLedger.remainingPayableToday >= 0 ? '#137A38' : '#D92D20' },
-                  ]}
-                >
-                  {formatRupees(dailyLedger.remainingPayableToday)}
-                </Text>
+
+              {totalPendingSyncCount > 0 && (
+                <View style={styles.syncStatusPanel}>
+                  <View style={styles.syncPanelHeader}>
+                    <Text style={styles.syncPanelTitle}>Sync Status</Text>
+                    <View style={[styles.syncPendingBadge, (syncStatus?.running || isManualSyncing) && styles.syncRunningBadge]}>
+                      <Text style={styles.syncPendingBadgeText}>
+                        {(syncStatus?.running || isManualSyncing) ? 'Syncing...' : `${totalPendingSyncCount} Pending`}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View style={styles.syncConnRow}>
+                    <View style={[styles.syncConnDot, { backgroundColor: isOnline ? '#16A34A' : '#DC2626' }]} />
+                    <Text style={[styles.syncConnText, { color: isOnline ? '#15803D' : '#B91C1C' }]}>
+                      {isOnline ? 'Internet connected' : 'Offline — waiting for internet'}
+                    </Text>
+                  </View>
+
+                  <Text style={styles.syncPanelSub}>
+                    {totalPendingSyncCount} {totalPendingSyncCount === 1 ? 'record is' : 'records are'} waiting to sync with the database.
+                  </Text>
+
+                  <View style={styles.syncRecordsBox}>
+                    <View style={styles.syncRecordsSummaryRow}>
+                      <Text style={styles.syncRecordsLabel}>Pending records</Text>
+                      <Text style={styles.syncRecordsCount}>{totalPendingSyncCount}</Text>
+                    </View>
+
+                    {(dayStatusSyncQueue || []).map((q) => (
+                      <View key={q.id} style={styles.syncRecordItem}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.syncRecordTitle}>
+                            {q.date} · {(q.selectedIds || []).length} मजदूर चयन
+                          </Text>
+                          {q.error ? (
+                            <Text style={styles.syncRecordError} numberOfLines={2}>
+                              ⚠️ {q.error}
+                            </Text>
+                          ) : null}
+                        </View>
+                        <View style={[
+                          styles.syncItemPill,
+                          q.status === 'syncing' && styles.syncItemPillSyncing,
+                          q.status === 'failed' && styles.syncItemPillFailed,
+                        ]}>
+                          <Text style={[
+                            styles.syncItemPillText,
+                            q.status === 'syncing' && styles.syncItemPillTextSyncing,
+                            q.status === 'failed' && styles.syncItemPillTextFailed,
+                          ]}>
+                            {q.status === 'syncing' ? 'Syncing' : q.status === 'failed' ? 'Failed' : 'Pending'}
+                          </Text>
+                        </View>
+                      </View>
+                    ))}
+
+                    {failedWorkEntries.map((f) => (
+                      <View key={`fail_${f.localId}`} style={styles.syncRecordItem}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.syncRecordTitle}>Work Entry: {f.localId}</Text>
+                          {f.message ? (
+                            <Text style={styles.syncRecordError} numberOfLines={2}>
+                              ⚠️ {f.message}
+                            </Text>
+                          ) : null}
+                        </View>
+                        <View style={[styles.syncItemPill, styles.syncItemPillFailed]}>
+                          <Text style={[styles.syncItemPillText, styles.syncItemPillTextFailed]}>Failed</Text>
+                        </View>
+                      </View>
+                    ))}
+
+                    {syncStatus?.lastError && failedWorkEntries.length === 0 ? (
+                      <Text style={styles.syncRecordError}>⚠️ {syncStatus.lastError}</Text>
+                    ) : null}
+                  </View>
+
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    {hasFailedSyncItems && (
+                      <TouchableOpacity
+                        onPress={handleRetryFailedSync}
+                        disabled={isManualSyncing || syncStatus?.running}
+                        activeOpacity={0.85}
+                        style={[
+                          styles.syncNowBtn,
+                          { flex: 1, backgroundColor: '#B91C1C' },
+                          (isManualSyncing || syncStatus?.running) && styles.syncNowBtnDisabled,
+                        ]}
+                      >
+                        <Text style={styles.syncNowBtnText}>
+                          {(isManualSyncing || syncStatus?.running) ? 'Retrying...' : 'Retry Failed'}
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+
+                    <TouchableOpacity
+                      onPress={handleManualSyncNow}
+                      disabled={isManualSyncing || syncStatus?.running}
+                      activeOpacity={0.85}
+                      style={[
+                        styles.syncNowBtn,
+                        { flex: 1 },
+                        (isManualSyncing || syncStatus?.running) && styles.syncNowBtnDisabled,
+                      ]}
+                    >
+                      <Text style={styles.syncNowBtnText}>
+                        {(isManualSyncing || syncStatus?.running) ? 'Syncing...' : 'Sync All'}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              )}
+
+              {/* Labour Selection Table Card */}
+              <View style={styles.selectionInnerCard}>
+                <View style={styles.selectionHeaderRow}>
+                  <TouchableOpacity
+                    onPress={handleToggleSummarySelectAll}
+                    style={styles.selectionHeaderLeft}
+                    activeOpacity={0.7}
+                  >
+                    <View style={[styles.selCheckbox, allSummarySelected && styles.selCheckboxChecked]}>
+                      {allSummarySelected && <Check size={13} color="#FFFFFF" strokeWidth={3} />}
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.selectionHeaderTitle}>
+                        मजदूर चुनें <Text style={styles.selectionHeaderSub}>(राशि समान रूप से वितरित होगी)</Text>
+                      </Text>
+                    </View>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    onPress={handleToggleSummarySelectAll}
+                    style={styles.selectAllBtn}
+                    activeOpacity={0.7}
+                  >
+                    <View style={[styles.selCheckboxSmall, allSummarySelected && styles.selCheckboxChecked]}>
+                      {allSummarySelected && <Check size={11} color="#FFFFFF" strokeWidth={3} />}
+                    </View>
+                    <Text style={styles.selectAllText}>
+                      {allSummarySelected ? 'सभी हटाएं' : 'सभी चुनें'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+
+                <View style={styles.selectionColHead}>
+                  <Text style={[styles.ledgerTh, { flex: 1, paddingLeft: 32 }]}>मजदूर का नाम</Text>
+                  <Text style={[styles.ledgerTh, { textAlign: 'right' }]}>दैनिक राशि (₹)</Text>
+                </View>
+
+                {eligibleSummaryLabourers.length === 0 ? (
+                  <View style={styles.emptySelectionBox}>
+                    <Text style={styles.emptySelectionText}>इस तारीख के लिए कोई पात्र मजदूर नहीं है।</Text>
+                  </View>
+                ) : (
+                  eligibleSummaryLabourers.map((lab) => {
+                    const isSelected = selectedSummaryIds.includes(lab.id);
+                    const allocAmt = Number(summaryAllocationsMap[lab.id]) || 0;
+                    return (
+                      <TouchableOpacity
+                        key={lab.id}
+                        onPress={() => handleToggleSummaryLabourer(lab.id)}
+                        activeOpacity={0.75}
+                        style={[
+                          styles.selectionLabRow,
+                          isSelected && styles.selectionLabRowSelected,
+                        ]}
+                      >
+                        <View style={[styles.selCheckbox, isSelected && styles.selCheckboxChecked]}>
+                          {isSelected && <Check size={13} color="#FFFFFF" strokeWidth={3} />}
+                        </View>
+                        <Text style={[styles.selectionLabName, isSelected && styles.selectionLabNameSelected]}>
+                          {lab.name}
+                        </Text>
+                        <Text style={[styles.selectionLabAmt, isSelected && styles.selectionLabAmtSelected]}>
+                          {isSelected ? formatRupees(allocAmt) : '–'}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })
+                )}
               </View>
             </View>
+
+            {/* Bottom Action CTA Button */}
+            <TouchableOpacity
+              onPress={handleSaveSummaryDistribution}
+              disabled={summarySelectedCount === 0 || isSavingSelection}
+              activeOpacity={0.85}
+              style={[
+                styles.saveCtaBtn,
+                (summarySelectedCount === 0 || isSavingSelection) && styles.saveCtaBtnDisabled,
+              ]}
+            >
+              <Save size={18} color="#FFFFFF" />
+              <Text style={styles.saveCtaText}>
+                {summarySelectedCount === 0
+                  ? 'वितरण सेव करने के लिए कम से कम 1 मजदूर चुनें'
+                  : `${formatRupees(summaryDailyWagePool)} को ${summarySelectedCount} मजदूरों में बाँटें और सेव करें`}
+              </Text>
+            </TouchableOpacity>
+
+            {summarySelectedCount === 0 && (
+              <Text style={styles.zeroSelectedHint}>
+                ⚠️ कोई मजदूर चयनित नहीं है। कृपया ऊपर चेकबॉक्स से कम से कम एक मजदूर चुनें।
+              </Text>
+            )}
 
             {/* Individual Labourer Daily Balances Table */}
             <View style={styles.ledgerCard}>
@@ -635,7 +1027,7 @@ export default function DailyPaymentScreen({ route, navigation }) {
                 <Text style={[styles.ledgerTh, { width: 65, textAlign: 'right' }]}>बकाया</Text>
               </View>
 
-              {dailyLedger.labourerLedger.map((lab) => {
+              {(dailyLedger?.labourerLedger || []).map((lab) => {
                 const isNeg = lab.remainingBalance < 0;
                 return (
                   <View key={lab.labourerId} style={styles.ledgerTableRow}>
@@ -674,8 +1066,8 @@ export default function DailyPaymentScreen({ route, navigation }) {
               <Text style={styles.detailsTitle}>आज की प्रविष्टियां विवरण (Saved Records)</Text>
 
               {/* Work */}
-              <Text style={styles.itemTypeHeader}>📦 उत्पादन कार्य ({dailyLedger.workEntries.length})</Text>
-              {dailyLedger.workEntries.map((w) => (
+              <Text style={styles.itemTypeHeader}>📦 उत्पादन कार्य ({(dailyLedger?.workEntries || []).length})</Text>
+              {(dailyLedger?.workEntries || []).map((w) => (
                 <View key={w.id} style={styles.detailRow}>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.detailName}>{w.categoryName}</Text>
@@ -705,8 +1097,8 @@ export default function DailyPaymentScreen({ route, navigation }) {
               ))}
 
               {/* Payments */}
-              <Text style={[styles.itemTypeHeader, { marginTop: 12 }]}>💵 भुगतान प्रविष्टियां ({dailyLedger.payments.length})</Text>
-              {dailyLedger.payments.map((p) => (
+              <Text style={[styles.itemTypeHeader, { marginTop: 12 }]}>💵 भुगतान प्रविष्टियां ({(dailyLedger?.payments || []).length})</Text>
+              {(dailyLedger?.payments || []).map((p) => (
                 <View key={p.id} style={styles.detailRow}>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.detailName}>{p.labourerName}</Text>
@@ -723,8 +1115,8 @@ export default function DailyPaymentScreen({ route, navigation }) {
               ))}
 
               {/* Expenses */}
-              <Text style={[styles.itemTypeHeader, { marginTop: 12 }]}>☕ सेवा खर्च प्रविष्टियां ({dailyLedger.serviceExpenses.length})</Text>
-              {dailyLedger.serviceExpenses.map((e) => (
+              <Text style={[styles.itemTypeHeader, { marginTop: 12 }]}>☕ सेवा खर्च प्रविष्टियां ({(dailyLedger?.serviceExpenses || []).length})</Text>
+              {(dailyLedger?.serviceExpenses || []).map((e) => (
                 <View key={e.id} style={styles.detailRow}>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.detailName}>{e.expenseName}</Text>
@@ -1301,5 +1693,297 @@ const styles = StyleSheet.create({
   detailAmt: {
     fontSize: 12.5,
     fontWeight: '900',
+  },
+  // Summary Tab Labour Selection UI (LH-DAILY-LABOUR-SELECTION-PERSISTENCE-01)
+  selectionOuterCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#EFECE6',
+    gap: 10,
+  },
+  selectionOuterTitle: {
+    fontSize: 14,
+    fontWeight: '900',
+    color: '#1E293B',
+  },
+  offlinePendingBanner: {
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    borderRadius: 8,
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+  },
+  offlinePendingText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#B45309',
+  },
+  // Actionable Sync Status Panel (LH-OFFLINE-SYNC-RECOVERY-01)
+  syncStatusPanel: {
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    borderRadius: 12,
+    padding: 12,
+    gap: 8,
+  },
+  syncPanelHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  syncPanelTitle: {
+    fontSize: 14,
+    fontWeight: '900',
+    color: '#1E293B',
+  },
+  syncPendingBadge: {
+    backgroundColor: '#FEF3C7',
+    borderWidth: 1,
+    borderColor: '#F59E0B',
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  syncRunningBadge: {
+    backgroundColor: '#DBEAFE',
+    borderColor: '#3B82F6',
+  },
+  syncPendingBadgeText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#92400E',
+  },
+  syncConnRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  syncConnDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  syncConnText: {
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  syncPanelSub: {
+    fontSize: 12,
+    color: '#475569',
+    fontWeight: '600',
+  },
+  syncRecordsBox: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#F1E8D0',
+    padding: 10,
+    gap: 6,
+  },
+  syncRecordsSummaryRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  syncRecordsLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#64748B',
+  },
+  syncRecordsCount: {
+    fontSize: 15,
+    fontWeight: '900',
+    color: '#1E293B',
+  },
+  syncRecordItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingTop: 6,
+    borderTopWidth: 1,
+    borderTopColor: '#F1F5F9',
+    gap: 8,
+  },
+  syncRecordTitle: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#1E293B',
+  },
+  syncRecordError: {
+    fontSize: 10.5,
+    fontWeight: '600',
+    color: '#DC2626',
+    marginTop: 2,
+  },
+  syncItemPill: {
+    backgroundColor: '#FEF3C7',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  syncItemPillSyncing: {
+    backgroundColor: '#DBEAFE',
+  },
+  syncItemPillFailed: {
+    backgroundColor: '#FEE2E2',
+  },
+  syncItemPillText: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#B45309',
+  },
+  syncItemPillTextSyncing: {
+    color: '#1D4ED8',
+  },
+  syncItemPillTextFailed: {
+    color: '#B91C1C',
+  },
+  syncNowBtn: {
+    backgroundColor: '#EE5A00',
+    borderRadius: 10,
+    paddingVertical: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  syncNowBtnDisabled: {
+    backgroundColor: '#FDBA74',
+  },
+  syncNowBtnText: {
+    fontSize: 13,
+    fontWeight: '900',
+    color: '#FFFFFF',
+  },
+  selectionInnerCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    overflow: 'hidden',
+  },
+  selectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 10,
+    paddingHorizontal: 10,
+    backgroundColor: '#FAF9F6',
+    borderBottomWidth: 1,
+    borderBottomColor: '#E2E8F0',
+    gap: 8,
+  },
+  selectionHeaderLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  selectionHeaderTitle: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    color: '#1E293B',
+  },
+  selectionHeaderSub: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#64748B',
+  },
+  selectAllBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  selectAllText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#1E293B',
+  },
+  selectionColHead: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    paddingVertical: 7,
+    paddingHorizontal: 10,
+    backgroundColor: '#F8FAFC',
+    borderBottomWidth: 1,
+    borderBottomColor: '#F1F5F9',
+  },
+  selectionLabRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 9,
+    paddingHorizontal: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F1F5F9',
+    backgroundColor: '#FFFFFF',
+    gap: 10,
+  },
+  selectionLabRowSelected: {
+    backgroundColor: '#E8F5EC',
+  },
+  selCheckbox: {
+    width: 20,
+    height: 20,
+    borderRadius: 5,
+    borderWidth: 1.5,
+    borderColor: '#CBD5E1',
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  selCheckboxSmall: {
+    width: 17,
+    height: 17,
+    borderRadius: 4,
+    borderWidth: 1.5,
+    borderColor: '#CBD5E1',
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  selCheckboxChecked: {
+    backgroundColor: '#137A38',
+    borderColor: '#137A38',
+  },
+  selectionLabName: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#1E293B',
+  },
+  selectionLabNameSelected: {
+    fontWeight: '900',
+    color: '#0F172A',
+  },
+  selectionLabAmt: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#64748B',
+  },
+  selectionLabAmtSelected: {
+    fontWeight: '900',
+    color: '#137A38',
+  },
+  emptySelectionBox: {
+    padding: 16,
+    alignItems: 'center',
+  },
+  emptySelectionText: {
+    fontSize: 12,
+    color: '#64748B',
+    fontWeight: '600',
+  },
+  saveCtaBtnDisabled: {
+    backgroundColor: '#94A3B8',
+    shadowOpacity: 0,
+    elevation: 0,
+  },
+  zeroSelectedHint: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#D92D20',
+    textAlign: 'center',
   },
 });

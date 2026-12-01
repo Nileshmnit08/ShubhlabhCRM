@@ -74,6 +74,8 @@ const LabourHisaabApprovals = lazy(() => import('./pages/LabourHisaabApprovals')
 
 const WebsiteCMS = lazy(() => import('./pages/WebsiteCMS'));
 const WebsiteLeads = lazy(() => import('./pages/WebsiteLeads'));
+const AppExplorer = lazy(() => import('./pages/AppExplorer'));
+const AppExplorerDetail = lazy(() => import('./pages/AppExplorer/AppDetail'));
 const VisitorManagement = lazy(() => import('./pages/VisitorManagement/VisitorManagement'));
 const CustomerAccessManagement = lazy(() => import('./pages/CustomerAccess/CustomerAccessManagement'));
 
@@ -408,6 +410,8 @@ function App() {
                     <Route path="labour-hisaab" element={<LabourHisaab />} />
                     <Route path="labour-hisaab/approvals" element={<LabourHisaabApprovals />} />
                     <Route path="website-cms/*" element={<WebsiteCMS />} />
+                    <Route path="app-explorer" element={<AppExplorer />} />
+                    <Route path="app-explorer/:appId" element={<AppExplorerDetail />} />
                   </Route>
                 </Route>
               </Route>

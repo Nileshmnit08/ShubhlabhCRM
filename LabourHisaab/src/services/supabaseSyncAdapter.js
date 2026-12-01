@@ -71,6 +71,17 @@ export function createSupabaseSyncAdapter(supabase, { selectedContractorId = nul
       return rows;
     },
 
+    async fetchDayStatuses(contractorId) {
+      const { rows, error } = await pageAll(() => supabase.from('labour_daily_labourer_status')
+        .select('contractor_id, work_date, labourer_id, is_active, updated_at, labourers(local_id)')
+        .eq('contractor_id', contractorId).order('work_date'));
+      if (error) {
+        // Table may not be provisioned on older servers; treat gracefully
+        return [];
+      }
+      return rows;
+    },
+
     /**
      * The signed-in account's ACTIVE memberships of ACTIVE contractors, with names
      * (RLS: a user reads only their own membership rows and the contractors they belong to).

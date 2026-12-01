@@ -413,11 +413,17 @@ export default function LabourHisaab() {
     if (!statusModal.labourer) return;
     const { contractorId: cId, workDate: wDate, name: lName } = statusModal.labourer;
 
+    const labObj = (data.labourers || []).find(l => l.id === labourerId || l.local_id === labourerId);
     const key = makeDayStatusKey(cId, wDate, labourerId);
     const updatedStatusMap = {
       ...dayStatusMap,
       [key]: isActive,
+      [makeDayStatusKey('ALL', wDate, labourerId)]: isActive,
     };
+    if (labObj?.local_id) {
+      updatedStatusMap[makeDayStatusKey(cId, wDate, labObj.local_id)] = isActive;
+      updatedStatusMap[makeDayStatusKey('ALL', wDate, labObj.local_id)] = isActive;
+    }
     saveDayStatusToStorage(updatedStatusMap);
     setDayStatusMap(updatedStatusMap);
 

@@ -85,16 +85,24 @@ export function LabourHisaabProvider({ children }) {
 
   // LH-ACTIVE-STATUS-CALC-01: Day-wise labourer active/inactive status list
   const [dayStatusList, setDayStatusList] = useState([]);
+  const [dayStatusSyncQueue, setDayStatusSyncQueue] = useState([]);
+  const [isOnline, setIsOnline] = useState(true);
+  const prevOnlineRef = useRef(true);
+  const dayStatusListRef = useRef(dayStatusList);
+  dayStatusListRef.current = dayStatusList;
+  const dayStatusSyncQueueRef = useRef(dayStatusSyncQueue);
+  dayStatusSyncQueueRef.current = dayStatusSyncQueue;
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       setIsLoading(true);
       try {
-        let [savedEntries, savedLabourers, savedDayStatus, savedPayments, savedExpenses] = await Promise.all([
+        let [savedEntries, savedLabourers, savedDayStatus, savedDayStatusQueue, savedPayments, savedExpenses] = await Promise.all([
           repo.init(),
           deviceStore.loadList(STORAGE_KEYS.labourers),
           deviceStore.loadList(STORAGE_KEYS.dayStatus),
+          deviceStore.loadList(STORAGE_KEYS.dayStatusSyncQueue),
           deviceStore.loadList(STORAGE_KEYS.payments),
           deviceStore.loadList(STORAGE_KEYS.serviceExpenses),
         ]);
@@ -158,6 +166,7 @@ export function LabourHisaabProvider({ children }) {
         // First launch has no saved roster: start from the default roster and save it once changed.
         if (savedLabourers && savedLabourers.length > 0) setLabourers(savedLabourers);
         if (savedDayStatus && savedDayStatus.length > 0) setDayStatusList(savedDayStatus);
+        if (savedDayStatusQueue && savedDayStatusQueue.length > 0) setDayStatusSyncQueue(savedDayStatusQueue);
 
         // Hydrate payments (use saved if present, else seed initial historical payments)
         let paymentsToUse = savedPayments;
@@ -345,6 +354,42 @@ export function LabourHisaabProvider({ children }) {
     return run;
   };
 
+  const checkConnectivity = async () => {
+    if (!supabase) {
+      setIsOnline(false);
+      return false;
+    }
+    try {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 4000) : null;
+      const { error: pingErr } = await supabase.from('contractors').select('id').limit(1);
+      if (timer) clearTimeout(timer);
+      const msg = String(pingErr?.message || '');
+      const offline = Boolean(pingErr && /network request failed|failed to fetch|timed? ?out|offline|ENOTFOUND|ECONNREFUSED/i.test(msg));
+      const online = !offline;
+      const wasOffline = !prevOnlineRef.current;
+      prevOnlineRef.current = online;
+      setIsOnline(online);
+      if (online && wasOffline && (dayStatusSyncQueueRef.current || []).length > 0 && cloudUserRef.current) {
+        runSync();
+      }
+      return online;
+    } catch (_e) {
+      prevOnlineRef.current = false;
+      setIsOnline(false);
+      return false;
+    }
+  };
+
+  const retryFailedSync = async () => {
+    const updated = (dayStatusSyncQueueRef.current || []).map(q =>
+      q.status === 'failed' ? { ...q, status: 'pending', error: null } : q
+    );
+    setDayStatusSyncQueue(updated);
+    await deviceStore.saveList(STORAGE_KEYS.dayStatusSyncQueue, updated).catch(() => {});
+    return runSync();
+  };
+
   const syncOnce = async () => {
     if (!supabase || !cloudUserRef.current || !repo.isReady()) { lastSyncError.current = null; await refreshPending(); return null; }
     syncRunning.current = true;
@@ -352,6 +397,7 @@ export function LabourHisaabProvider({ children }) {
     let outcome = null;
     lastSyncError.current = null;
     try {
+      // 1. Run core syncAll first so contractorId & server labourer UUIDs are resolved
       outcome = await syncAll({
         adapter: createSupabaseSyncAdapter(supabase, { selectedContractorId: selectedContractorRef.current }),
         store: syncStore,
@@ -365,6 +411,163 @@ export function LabourHisaabProvider({ children }) {
       });
       console.log(`[LH-SYNC] uploaded=${outcome.uploaded} unchanged=${outcome.unchanged} deleted=${outcome.deleted} downloaded=${outcome.downloaded} labourersDownloaded=${outcome.labourersDownloaded} missingOnServer=${outcome.missingOnServer} registers=${outcome.registers ? outcome.registers.length : 'n/a'} failed=${outcome.failed.length}`);
       if (outcome.registers) setRegisters(outcome.registers);
+
+      // 2. Flush pending offline daily labour selection queue individually (LH-OFFLINE-SYNC-RECOVERY-01)
+      const pendingQueue = dayStatusSyncQueueRef.current || [];
+      const remainingQueue = [];
+      if (pendingQueue.length > 0) {
+        const resolvedCId = scopeRef.current.activeId || outcome?.contractorId || cloudContractorRef.current;
+        const uuidCache = new Map();
+        const getUuidMap = async (cId) => {
+          if (uuidCache.has(cId)) return uuidCache.get(cId);
+          const { data: srvLabs, error: labErr } = await supabase
+            .from('labourers')
+            .select('id, local_id')
+            .eq('contractor_id', cId);
+          if (labErr) throw new Error(labErr.message || 'Labourer lookup failed');
+          const m = new Map((srvLabs || []).map(r => [String(r.local_id), r.id]));
+          uuidCache.set(cId, m);
+          return m;
+        };
+
+        for (const qItem of pendingQueue) {
+          const targetContractor = qItem.contractorId || resolvedCId;
+          // Live progress: Pending -> Syncing
+          setDayStatusSyncQueue(prev => prev.map(x => (x.id === qItem.id ? { ...x, status: 'syncing', error: null } : x)));
+          if (!targetContractor) {
+            remainingQueue.push({ ...qItem, status: 'failed', error: 'No contractor selected' });
+            continue;
+          }
+          try {
+            const uuidByLocal = await getUuidMap(targetContractor);
+            const selectedSet = new Set((qItem.selectedIds || []).map(String));
+            const selectedUuids = [...selectedSet]
+              .map(id => uuidByLocal.get(id) || (id.includes('-') && id.length === 36 ? id : null))
+              .filter(Boolean);
+
+            const { error: rpcErr } = await supabase.rpc('lh_save_daily_labour_selection', {
+              p_contractor: targetContractor,
+              p_work_date: qItem.date,
+              p_selected_labourer_ids: selectedUuids,
+              p_reason: qItem.reason || 'Offline queued selection sync',
+            });
+
+            let syncedOk = !rpcErr;
+            let finalErrMsg = rpcErr ? (rpcErr.message || String(rpcErr)) : null;
+
+            // Fallback if 264 RPC is not yet deployed on Supabase: upsert directly to labour_daily_labourer_status
+            if (rpcErr) {
+              const eligible = allLabourersRef.current.filter(l => {
+                if (l.contractorId && l.contractorId !== targetContractor) return false;
+                const jd = l.joinDate || l.join_date || l.joining_date;
+                if (jd && qItem.date && jd > qItem.date) return false;
+                return true;
+              });
+              const nowIso = new Date().toISOString();
+              const upsertRows = eligible
+                .map(l => {
+                  const uuid = uuidByLocal.get(String(l.id)) || l.serverId;
+                  if (!uuid) return null;
+                  return {
+                    contractor_id: targetContractor,
+                    work_date: qItem.date,
+                    labourer_id: uuid,
+                    is_active: selectedSet.has(String(l.id)),
+                    reason: qItem.reason || 'Offline queued selection sync',
+                    updated_at: nowIso,
+                  };
+                })
+                .filter(Boolean);
+
+              if (upsertRows.length > 0) {
+                const { error: upErr } = await supabase
+                  .from('labour_daily_labourer_status')
+                  .upsert(upsertRows, { onConflict: 'contractor_id,work_date,labourer_id' });
+                if (!upErr) {
+                  syncedOk = true;
+                  finalErrMsg = null;
+                } else {
+                  finalErrMsg = upErr.message || finalErrMsg;
+                }
+              }
+            }
+
+            if (!syncedOk) {
+              remainingQueue.push({
+                ...qItem,
+                status: 'failed',
+                error: finalErrMsg || 'Sync failed',
+                lastAttemptAt: new Date().toISOString(),
+              });
+            }
+          } catch (qErr) {
+            remainingQueue.push({
+              ...qItem,
+              status: 'failed',
+              error: qErr?.message || String(qErr),
+              lastAttemptAt: new Date().toISOString(),
+            });
+          }
+        }
+        setDayStatusSyncQueue(remainingQueue);
+        await deviceStore.saveList(STORAGE_KEYS.dayStatusSyncQueue, remainingQueue).catch(() => {});
+      }
+
+      // Merge remote day-wise labour selection status (LH-DAILY-LABOUR-SELECTION-PERSISTENCE-01)
+      if (Array.isArray(outcome.dayStatuses) && outcome.dayStatuses.length > 0) {
+        const pendingDates = new Set((remainingQueue || []).map(q => `${q.contractorId || outcome.contractorId}|${q.date}`));
+        let mergedList = [...(dayStatusListRef.current || [])];
+        const affectedDates = new Set();
+        for (const row of outcome.dayStatuses) {
+          const d = String(row.work_date || '').slice(0, 10);
+          const cId = row.contractor_id || outcome.contractorId;
+          if (!d || pendingDates.has(`${cId}|${d}`)) continue;
+          const localId = row.labourers?.local_id ? String(row.labourers.local_id) : String(row.labourer_id);
+          const uuid = String(row.labourer_id);
+          const isAct = Boolean(row.is_active);
+          const baseItem = {
+            contractorId: cId,
+            date: d,
+            labourerId: localId,
+            isActive: isAct,
+            updatedAt: row.updated_at || new Date().toISOString(),
+          };
+          mergedList = upsertById(mergedList, { ...baseItem, id: makeDayStatusKey(cId, d, localId) });
+          mergedList = upsertById(mergedList, { ...baseItem, id: makeDayStatusKey('ALL', d, localId), contractorId: 'ALL' });
+          mergedList = upsertById(mergedList, { ...baseItem, id: makeDayStatusKey(cId, d, uuid), labourerId: uuid });
+          mergedList = upsertById(mergedList, { ...baseItem, id: makeDayStatusKey('ALL', d, uuid), contractorId: 'ALL', labourerId: uuid });
+          affectedDates.add(d);
+        }
+        setDayStatusList(mergedList);
+        deviceStore.saveList(STORAGE_KEYS.dayStatus, mergedList).catch(() => {});
+
+        if (affectedDates.size > 0 && repo.isReady()) {
+          const mergedMap = {};
+          mergedList.forEach(item => { if (item && item.id) mergedMap[item.id] = item.isActive; });
+          let currentEntries = repo.list();
+          let changed = false;
+          for (const d of affectedDates) {
+            const nextEntries = redistributeDailyWorkAllocations({
+              workEntries: currentEntries,
+              date: d,
+              contractorId: outcome.contractorId,
+              dayStatusMap: mergedMap,
+              labourers: allLabourersRef.current,
+            });
+            for (const entry of nextEntries.filter(e => e.date === d)) {
+              const prev = currentEntries.find(x => x.id === entry.id);
+              if (JSON.stringify(prev?.allocations) !== JSON.stringify(entry.allocations)) {
+                await repo.upsert(entry);
+                changed = true;
+              }
+            }
+            currentEntries = nextEntries;
+          }
+          if (changed) {
+            showSaved(repo.list());
+          }
+        }
+      }
       cloudRoleRef.current = outcome.role || null;
       cloudContractorRef.current = outcome.contractorId || null;
       // Remember which contractor this phone's entries belong to (first successful sync).
@@ -402,12 +605,28 @@ export function LabourHisaabProvider({ children }) {
   };
 
   // Other phones' work appears without a restart: sync when the app returns to the foreground,
+  // probe connectivity every 10s when pending records exist (and auto-sync on reconnect),
   // and every 60 s while it is open (cheap when nothing changed).
   useEffect(() => {
     if (!storageReady || !cloudUser) return undefined;
-    const sub = AppState.addEventListener('change', (st) => { if (st === 'active') runSync(); });
+    checkConnectivity();
+    const sub = AppState.addEventListener('change', (st) => {
+      if (st === 'active') {
+        checkConnectivity();
+        runSync();
+      }
+    });
     const timer = setInterval(() => { if (AppState.currentState === 'active') runSync(); }, 60000);
-    return () => { sub?.remove?.(); clearInterval(timer); };
+    const reconnectTimer = setInterval(() => {
+      if (AppState.currentState === 'active' && (dayStatusSyncQueueRef.current || []).length > 0) {
+        checkConnectivity();
+      }
+    }, 10000);
+    return () => {
+      sub?.remove?.();
+      clearInterval(timer);
+      clearInterval(reconnectTimer);
+    };
   }, [storageReady, cloudUser]);
 
   // Session restore + auth changes.
@@ -730,6 +949,159 @@ export function LabourHisaabProvider({ children }) {
     return nextActive;
   };
 
+  // LH-DAILY-LABOUR-SELECTION-PERSISTENCE-01:
+  // Atomic date-wise selection of labourers (checkboxes / Select All / Deselect All).
+  // Persists immediately to local storage and Supabase (or queues offline), and redistributes
+  // that date's daily wage pool equally among selected labourers.
+  const setDailyLabourSelection = async (date = selectedDate, selectedIds = [], { reason = 'Daily labour selection update' } = {}) => {
+    const targetDate = String(date || selectedDate).slice(0, 10);
+    const eligibleLabourers = allLabourers.filter(l => {
+      if (!inScopeNow(l)) return false;
+      const joinDate = l.joinDate || l.join_date || l.joining_date;
+      if (joinDate && targetDate && joinDate > targetDate) return false;
+      return true;
+    });
+
+    const selectedSet = new Set((selectedIds || []).map(String));
+    const nowIso = new Date().toISOString();
+
+    let nextDayStatusList = [...(dayStatusListRef.current || [])];
+    const updatedMap = { ...dayStatusMap };
+
+    for (const lab of eligibleLabourers) {
+      const isSelected = selectedSet.has(String(lab.id));
+      const labUuid = lab.serverId || (String(lab.id).includes('-') && String(lab.id).length === 36 ? lab.id : null);
+      const statusItem = {
+        id: makeDayStatusKey(scope.activeId, targetDate, lab.id),
+        contractorId: scope.activeId || null,
+        date: targetDate,
+        labourerId: lab.id,
+        isActive: isSelected,
+        updatedAt: nowIso,
+      };
+
+      const keys = [
+        { k: makeDayStatusKey(scope.activeId, targetDate, lab.id), cId: scope.activeId || null, lId: lab.id },
+        { k: makeDayStatusKey('ALL', targetDate, lab.id), cId: 'ALL', lId: lab.id },
+        { k: `${targetDate}_${lab.id}`, cId: scope.activeId || null, lId: lab.id },
+      ];
+      if (labUuid) {
+        keys.push(
+          { k: makeDayStatusKey(scope.activeId, targetDate, labUuid), cId: scope.activeId || null, lId: labUuid },
+          { k: makeDayStatusKey('ALL', targetDate, labUuid), cId: 'ALL', lId: labUuid },
+          { k: `${targetDate}_${labUuid}`, cId: scope.activeId || null, lId: labUuid }
+        );
+      }
+
+      for (const { k, cId, lId } of keys) {
+        updatedMap[k] = isSelected;
+        nextDayStatusList = upsertById(nextDayStatusList, { ...statusItem, id: k, contractorId: cId, labourerId: lId });
+      }
+    }
+
+    setDayStatusList(nextDayStatusList);
+    await deviceStore.saveList(STORAGE_KEYS.dayStatus, nextDayStatusList).catch(err => {
+      console.warn('[LH-STORAGE] dayStatus save failed:', err);
+    });
+
+    // Redistribute all work entries for targetDate ONLY (historical date independence)
+    const redistributedEntries = redistributeDailyWorkAllocations({
+      workEntries: allWorkEntries,
+      date: targetDate,
+      contractorId: scope.activeId,
+      dayStatusMap: updatedMap,
+      labourers: allLabourers,
+    });
+
+    const dayEntries = redistributedEntries.filter(e => e.date === targetDate && inScopeNow(e));
+    if (dayEntries.length > 0) {
+      for (const entry of dayEntries) {
+        await repo.upsert({ ...entry, updatedAt: nowIso });
+        labourDatabaseService.updateWorkEntry(entry.id, entry).catch(() => {});
+      }
+      showSaved(repo.list());
+    }
+
+    // Immediate DB persistence (or offline sync queue)
+    let syncedToDb = false;
+    if (isCloudConfigured && cloudUserRef.current && scope.activeId) {
+      try {
+        const { data: srvLabs } = await supabase
+          .from('labourers')
+          .select('id, local_id')
+          .eq('contractor_id', scope.activeId);
+        const uuidByLocal = new Map((srvLabs || []).map(r => [String(r.local_id), r.id]));
+        const selectedUuids = [...selectedSet]
+          .map(id => uuidByLocal.get(id) || (id.includes('-') && id.length === 36 ? id : null))
+          .filter(Boolean);
+
+        const { error: rpcErr } = await supabase.rpc('lh_save_daily_labour_selection', {
+          p_contractor: scope.activeId,
+          p_work_date: targetDate,
+          p_selected_labourer_ids: selectedUuids,
+          p_reason: reason,
+        });
+
+        if (!rpcErr) {
+          syncedToDb = true;
+        } else {
+          // Fallback to direct table upsert if 264 RPC is not yet deployed
+          const upsertRows = eligibleLabourers
+            .map(l => {
+              const uuid = uuidByLocal.get(String(l.id)) || l.serverId;
+              if (!uuid) return null;
+              return {
+                contractor_id: scope.activeId,
+                work_date: targetDate,
+                labourer_id: uuid,
+                is_active: selectedSet.has(String(l.id)),
+                reason,
+                updated_at: nowIso,
+              };
+            })
+            .filter(Boolean);
+          if (upsertRows.length > 0) {
+            const { error: upErr } = await supabase
+              .from('labour_daily_labourer_status')
+              .upsert(upsertRows, { onConflict: 'contractor_id,work_date,labourer_id' });
+            if (!upErr) syncedToDb = true;
+          }
+        }
+      } catch (cloudErr) {
+        console.warn('[LH-SUPABASE] Selection sync error (queued offline):', cloudErr);
+      }
+    }
+
+    if (!syncedToDb) {
+      const targetCId = scope.activeId || cloudContractorRef.current || null;
+      const queueItem = {
+        id: `${targetCId || 'local'}|${targetDate}`,
+        contractorId: targetCId,
+        date: targetDate,
+        selectedIds: [...selectedSet],
+        reason,
+        status: 'pending',
+        error: null,
+        updatedAt: nowIso,
+      };
+      const nextQueue = upsertById(dayStatusSyncQueueRef.current || [], queueItem);
+      setDayStatusSyncQueue(nextQueue);
+      deviceStore.saveList(STORAGE_KEYS.dayStatusSyncQueue, nextQueue).catch(() => {});
+      checkConnectivity().catch(() => {});
+    } else if ((dayStatusSyncQueueRef.current || []).some(q => q.date === targetDate)) {
+      const nextQueue = (dayStatusSyncQueueRef.current || []).filter(q => q.date !== targetDate);
+      setDayStatusSyncQueue(nextQueue);
+      deviceStore.saveList(STORAGE_KEYS.dayStatusSyncQueue, nextQueue).catch(() => {});
+    }
+
+    return {
+      date: targetDate,
+      selectedCount: selectedSet.size,
+      syncedToDb,
+      queuedOffline: !syncedToDb,
+    };
+  };
+
   const updateLabourer = (id, updates) => {
     setLabourers(prev =>
       prev.map(lab => (lab.id === id && inScopeNow(lab) ? { ...lab, ...updates } : lab))
@@ -1038,6 +1410,72 @@ export function LabourHisaabProvider({ children }) {
       return next;
     });
     labourDatabaseService.deleteServiceExpense(id).catch(() => {});
+  };
+
+  // LH-DAILY-EXPENSE-DEFAULT-ZERO-01:
+  // Upserts a category expense for a specific date:
+  // - If amount <= 0 and existing record exists -> deletes it (clears to ₹0).
+  // - If amount <= 0 and no existing record -> no-op (never creates zero-value transactions).
+  // - If amount > 0 and existing record exists -> updates in place (no duplicate).
+  // - If amount > 0 and no existing record -> creates new record for that date.
+  const upsertDailyCategoryExpense = ({
+    date,
+    category,
+    expenseName,
+    amount,
+    description = '',
+    allocationType = 'contractor_expense',
+    allocatedLabourerIds = [],
+  }) => {
+    const targetDate = String(date || selectedDate).slice(0, 10);
+    const numericAmount = Number(amount) || 0;
+
+    setServiceExpenses(prev => {
+      const existing = prev.find(e => String(e.date || '').slice(0, 10) === targetDate && e.category === category);
+      if (numericAmount <= 0) {
+        if (!existing) return prev;
+        const next = prev.filter(e => e.id !== existing.id);
+        deviceStore.saveList(STORAGE_KEYS.serviceExpenses, next).catch(() => {});
+        labourDatabaseService.deleteServiceExpense(existing.id).catch(() => {});
+        return next;
+      }
+
+      const targetIds = allocationType === 'contractor_expense' ? [] : allocatedLabourerIds;
+      const deductions = distributeExpenseDeduction(numericAmount, allocationType, targetIds);
+
+      if (existing) {
+        const updated = {
+          ...existing,
+          expenseName: (expenseName || existing.expenseName || '').trim(),
+          amount: numericAmount,
+          description: (description || existing.description || '').trim(),
+          allocationType,
+          allocatedLabourerIds: targetIds,
+          deductions,
+          updatedAt: new Date().toISOString(),
+        };
+        const next = prev.map(e => (e.id === existing.id ? updated : e));
+        deviceStore.saveList(STORAGE_KEYS.serviceExpenses, next).catch(() => {});
+        return next;
+      }
+
+      const created = {
+        id: `EXP_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+        date: targetDate,
+        category,
+        expenseName: (expenseName || '').trim(),
+        amount: numericAmount,
+        description: (description || '').trim(),
+        allocationType,
+        allocatedLabourerIds: targetIds,
+        deductions,
+        createdAt: new Date().toISOString(),
+      };
+      const next = [created, ...prev];
+      deviceStore.saveList(STORAGE_KEYS.serviceExpenses, next).catch(() => {});
+      labourDatabaseService.saveServiceExpense(created).catch(() => {});
+      return next;
+    });
   };
 
   // -------------------------------------------------------------
@@ -1596,9 +2034,14 @@ export function LabourHisaabProvider({ children }) {
     isCloudConfigured,
     cloudUser,
     syncStatus,
+    isOnline,
+    checkConnectivity,
+    dayStatusSyncQueue,
     cloudSignIn,
     cloudSignOut,
     syncNow: runSync,
+    syncAllNow: runSync,
+    retryFailedSync,
     confirmCloudSave,
     contractorState,
     loadContractors,
@@ -1612,6 +2055,8 @@ export function LabourHisaabProvider({ children }) {
     addLabourer,
     renameLabourer,
     toggleLabourerStatus,
+    setDailyLabourSelection,
+    pendingDayStatusSyncCount: dayStatusSyncQueue.length,
     isLabourerActiveOnDate,
     dayStatusList,
     dayStatusMap,
@@ -1628,6 +2073,7 @@ export function LabourHisaabProvider({ children }) {
     addServiceExpense,
     updateServiceExpense,
     deleteServiceExpense,
+    upsertDailyCategoryExpense,
 
     // Backup & Offline Operations (LH-QA-01)
     createBackup,

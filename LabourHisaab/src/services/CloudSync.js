@@ -547,6 +547,16 @@ export async function syncAll({ adapter, store, entries: entriesSource, labourer
     }
   }
 
+  // 6b. Date-wise labourer selection status (LH-DAILY-LABOUR-SELECTION-PERSISTENCE-01).
+  if (adapter.fetchDayStatuses) {
+    try {
+      result.dayStatuses = await adapter.fetchDayStatuses(contractorId);
+    } catch (e) {
+      // Non-fatal on older servers
+      result.dayStatuses = null;
+    }
+  }
+
   // 7. Drop tombstones that are finished: server delete done and entry gone from the phone.
   const pendingDeletes = new Set((await store.getDeletes()).map(d => d.id));
   const stillOnPhone = new Set((await readEntries()).map(e => e.id));

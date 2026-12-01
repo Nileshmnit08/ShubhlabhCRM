@@ -14,7 +14,12 @@ const suites = [
   'LabourHisaab/tests/test_lh_equal_distribution_critical_fix_11.mjs',
   'LabourHisaab/tests/test_lh_historical_daily_redistribution_audit_12.mjs',
   'LabourHisaab/tests/test_lh_crm_mobile_period_reconciliation_13.mjs',
-  'LabourHisaab/tests/test_lh_november_mobile_crm_reconciliation_14.mjs'
+  'LabourHisaab/tests/test_lh_november_mobile_crm_reconciliation_14.mjs',
+  'LabourHisaab/tests/test_lh_daily_labour_selection_persistence_01.mjs',
+  'LabourHisaab/tests/test_lh_daily_expense_default_zero_01.mjs',
+  'LabourHisaab/tests/test_lh_offline_sync_recovery_01.mjs',
+  'LabourHisaab/tests/test_lh_daily_payment_crash_fix_01.mjs',
+  'LabourHisaab/tests/test_lh_sync_database_repair_01.mjs'
 ];
 
 let totalPassed = 0;

@@ -157,6 +157,17 @@ export const NAV_SECTIONS = [
         permissionKey: 'admin',
         pinEligible: true,
       },
+      {
+        id: 'app-explorer',
+        label: 'App Explorer',
+        href: '/app-explorer',
+        icon: Layers,
+        iconColor: '#22C55E',
+        badgeSource: null,
+        badgeText: 'New',
+        permissionKey: 'admin',
+        pinEligible: true,
+      },
     ],
   },
 

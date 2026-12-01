@@ -9,6 +9,7 @@ export const STORAGE_KEYS = {
   workEntries: '@labourhisaab/v1/work_entries',
   labourers: '@labourhisaab/v1/labourers',
   dayStatus: '@labourhisaab/v1/day_status',
+  dayStatusSyncQueue: '@labourhisaab/v1/day_status_sync_queue',
   payments: '@labourhisaab/v1/payments',
   serviceExpenses: '@labourhisaab/v1/service_expenses',
   settlements: '@labourhisaab/v1/settlements',

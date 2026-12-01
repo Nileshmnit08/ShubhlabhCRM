@@ -12,6 +12,7 @@ const EXPECTED_DAILY_LINKS = [
   { id: 'attendance', label: 'Attendance', href: '/attendance', permissionKey: 'admin' },
   { id: 'communication', label: 'Customer Communication', href: '/communication', permissionKey: 'admin' },
   { id: 'leads', label: 'Website Leads', href: '/leads', permissionKey: 'admin' },
+  { id: 'app-explorer', label: 'App Explorer', href: '/app-explorer', permissionKey: 'admin' },
 ];
 
 const isRouteActive = (item, pathname) => (
@@ -29,7 +30,7 @@ test('DAILY WORK section is first, non-collapsible, and lists all six priority l
   assert.equal(NAV_SECTIONS[0].collapsible, false);
 
   const items = NAV_SECTIONS[0].items;
-  assert.equal(items.length, 6);
+  assert.equal(items.length, 7);
 
   EXPECTED_DAILY_LINKS.forEach((expected, index) => {
     const actual = items[index];
@@ -41,11 +42,11 @@ test('DAILY WORK section is first, non-collapsible, and lists all six priority l
     assert.match(actual.iconColor, /^#[0-9A-Fa-f]{6}$/, `${expected.label} has a soft hex icon color`);
   });
 
-  // Soft icon colors and icons are distinct across the 6 shortcuts
+  // Soft icon colors and icons are distinct across the 7 shortcuts
   const uniqueColors = new Set(items.map((item) => item.iconColor.toLowerCase()));
   const uniqueIcons = new Set(items.map((item) => item.icon));
-  assert.equal(uniqueColors.size, 6, 'all 6 icons have distinct colors');
-  assert.equal(uniqueIcons.size, 6, 'all 6 items use distinct icons');
+  assert.equal(uniqueColors.size, 7, 'all 7 icons have distinct colors');
+  assert.equal(uniqueIcons.size, 7, 'all 7 items use distinct icons');
 });
 
 test('no duplicate navigation links exist across sections', () => {
@@ -73,7 +74,7 @@ test('role-based access and App.jsx route guards remain intact for all six links
   const visibleForAdmin = dailyItems.filter((item) => item.permissionKey === 'all' || item.permissionKey === 'admin');
 
   assert.deepEqual(visibleForStaff.map((i) => i.id), ['requirements', 'customers']);
-  assert.equal(visibleForAdmin.length, 6);
+  assert.equal(visibleForAdmin.length, 7);
 
   const app = read('../../App.jsx');
   const adminStart = app.indexOf('<Route element={<AdminRoute />}>');
@@ -84,7 +85,7 @@ test('role-based access and App.jsx route guards remain intact for all six links
     assert.ok(idx > 0 && idx < adminStart, `${route} remains accessible to all authenticated users`);
   }
 
-  for (const route of ['labour-hisaab', 'attendance', 'communication', 'leads']) {
+  for (const route of ['labour-hisaab', 'attendance', 'communication', 'leads', 'app-explorer']) {
     const idx = app.indexOf(`<Route path="${route}"`);
     assert.ok(idx > adminStart, `${route} remains inside AdminRoute`);
   }

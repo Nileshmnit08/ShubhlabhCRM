@@ -162,6 +162,9 @@ function NavItem({
         {!collapsed && badgeCount > 0 && (
           <NavBadge count={badgeCount} type={badgeType} />
         )}
+        {!collapsed && item.badgeText && (
+          <span className="nav-badge nav-badge-green">{item.badgeText}</span>
+        )}
       </div>
       {collapsed && badgeCount > 0 && (
         <span className="nav-badge-dot" aria-hidden="true" />
