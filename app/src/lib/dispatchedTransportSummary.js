@@ -184,6 +184,7 @@ export function resolveTransportDetails(dispatches, transporterMetadataMap = {},
     mobileNumber: mobile,
     dispatchDate,
     dispatchId: latest.id,
+    updatedAt: latest.updated_at || null,
     fallbackMessage: hasDetails ? null : 'Transport details unavailable'
   };
 }
@@ -307,6 +308,7 @@ export function resolveRequirementTransporter(req, customerLatestDispatchMap = {
       mobileNumber: details.mobileNumber,
       date: details.dispatchDate,
       dispatchId: details.dispatchId,
+      updatedAt: details.updatedAt || null,
       fallbackMessage: details.hasDetails ? null : 'Transport details unavailable'
     };
   }

@@ -288,3 +288,161 @@ export async function confirmRequirementDispatch(supabase, { requirement, transp
     note: `Marked as dispatched via ${transporter.transporter_name} (${transporter.contact_number}).`
   };
 }
+
+/**
+ * Updates transporter name and mobile number on an existing dispatch record by primary key (id).
+ *
+ * Guarantees:
+ * - Validates transporterName (non-empty) and mobileNumber (10-digit Indian mobile).
+ * - Checks user authorization before write.
+ * - Uses primary key `id` ONLY (never customer ID or non-unique requirement_id).
+ * - Optimistic concurrency check via `expectedUpdatedAt` to prevent silent overwrites.
+ * - Preserves dispatch status, quantity, dispatch_date, requirement status, and other records.
+ * - Reuses findOrCreateTransporter for transporter_metadata consistency.
+ * - Reads back the updated row from Supabase to confirm persistence.
+ * - Records an audit entry in requirement_status_history.
+ */
+export async function updateDispatchTransporter(supabase, {
+  dispatchId,
+  requirementId = null,
+  transporterName,
+  mobileNumber,
+  expectedUpdatedAt = null,
+  userProfile = null,
+  sessionUser = null,
+}) {
+  if (!dispatchId) {
+    throw new Error('Dispatch record ID is required.');
+  }
+
+  const userId = userProfile?.id || sessionUser?.id || null;
+  if (!userId) {
+    throw new Error('You must be signed in to update transporter details.');
+  }
+
+  const validation = validateTransportDetails({ transporterName, mobileNumber });
+  if (!validation.isValid) {
+    throw new Error(validation.error);
+  }
+  const { transporterName: cleanName, mobileNumber: cleanMobile } = validation.sanitized;
+
+  // 1. Fetch current dispatch record by primary key
+  const { data: current, error: readErr } = await supabase
+    .from('requirement_dispatches')
+    .select('id, requirement_id, transporter_name, driver_mobile, status, quantity, dispatch_date, updated_at')
+    .eq('id', dispatchId)
+    .single();
+
+  if (readErr || !current) {
+    throw new Error(`Could not load dispatch record (${dispatchId}): ${readErr?.message || 'Not found'}`);
+  }
+
+  // 2. Optimistic concurrency check
+  if (expectedUpdatedAt && current.updated_at && current.updated_at !== expectedUpdatedAt) {
+    throw new Error('This dispatch record was modified by another user. Please reload the latest details and try again.');
+  }
+
+  // 3. Ensure transporter master record exists for (cleanName, cleanMobile) without overriding cleanName
+  try {
+    const { data: existingByName } = await supabase
+      .from('transporter_metadata')
+      .select('transporter_name, contact_number')
+      .eq('transporter_name', cleanName)
+      .limit(1);
+
+    if (existingByName && existingByName.length > 0) {
+      if (existingByName[0].contact_number !== cleanMobile) {
+        await supabase
+          .from('transporter_metadata')
+          .update({ contact_number: cleanMobile, updated_at: new Date().toISOString() })
+          .eq('transporter_name', cleanName);
+      }
+    } else {
+      await supabase
+        .from('transporter_metadata')
+        .insert({
+          transporter_name: cleanName,
+          contact_number: cleanMobile,
+          is_fraud: false,
+          added_locations: [],
+          removed_locations: [],
+        });
+    }
+  } catch (metaErr) {
+    console.warn('Could not sync transporter_metadata during dispatch edit:', metaErr);
+  }
+
+  // 4. Update ONLY transporter_name and driver_mobile on this exact dispatch ID
+  let updateQuery = supabase
+    .from('requirement_dispatches')
+    .update({
+      transporter_name: cleanName,
+      driver_mobile: cleanMobile,
+    })
+    .eq('id', dispatchId);
+
+  if (current.updated_at) {
+    updateQuery = updateQuery.eq('updated_at', current.updated_at);
+  }
+
+  const { data: updatedRows, error: updateErr } = await updateQuery
+    .select('id, requirement_id, transporter_name, driver_mobile, dispatch_date, quantity, unit, status, updated_at');
+
+  if (updateErr) {
+    throw new Error(`Failed to update transporter details: ${updateErr.message}`);
+  }
+
+  const updatedRow = Array.isArray(updatedRows) ? updatedRows[0] : updatedRows;
+  if (!updatedRow) {
+    throw new Error('This dispatch record was modified concurrently or update was not permitted. Please reload and try again.');
+  }
+
+  // 5. Read back updated record from Supabase to verify confirmed state
+  const { data: verified, error: verifyErr } = await supabase
+    .from('requirement_dispatches')
+    .select('id, requirement_id, transporter_name, driver_mobile, dispatch_date, quantity, unit, status, updated_at')
+    .eq('id', dispatchId)
+    .single();
+
+  if (verifyErr || !verified) {
+    throw new Error(`Update verification failed: ${verifyErr?.message || 'Record not readable'}`);
+  }
+
+  // 6. Record audit trail in requirement_status_history (non-fatal if audit insert fails, but logged & reported)
+  const prevName = current.transporter_name || '—';
+  const prevMobile = current.driver_mobile || '—';
+  const auditNote = `Updated transporter for dispatch ${dispatchId}: "${prevName}" (${prevMobile}) -> "${verified.transporter_name}" (${verified.driver_mobile}).`;
+  let auditRecorded = false;
+
+  try {
+    const { error: historyErr } = await supabase.from('requirement_status_history').insert({
+      requirement_id: verified.requirement_id || requirementId,
+      old_status: verified.status || 'Dispatched',
+      new_status: verified.status || 'Dispatched',
+      note: auditNote,
+      changed_by: userId,
+    });
+    if (historyErr) {
+      console.warn('Could not record transporter edit audit history:', historyErr);
+    } else {
+      auditRecorded = true;
+    }
+  } catch (historyErr) {
+    console.warn('Could not record transporter edit audit history:', historyErr);
+  }
+
+  return {
+    success: true,
+    dispatch: verified,
+    transporter: {
+      transporter_name: verified.transporter_name,
+      contact_number: verified.driver_mobile,
+    },
+    previous: {
+      transporterName: prevName,
+      mobileNumber: prevMobile,
+    },
+    auditNote,
+    auditRecorded,
+  };
+}

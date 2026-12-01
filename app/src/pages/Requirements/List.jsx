@@ -11,7 +11,8 @@ import {
 } from '../../lib/requirementUndispatch';
 import DailyPendingDispatchReport from '../../components/requirements/DailyPendingDispatchReport';
 import {
-  confirmRequirementDispatch
+  confirmRequirementDispatch,
+  updateDispatchTransporter
 } from '../../lib/transporterDispatch';
 import {
   isRequirementDispatched,
@@ -23,6 +24,7 @@ import {
   resolveRequirementTransporter
 } from '../../lib/dispatchedTransportSummary';
 import MarkDispatchedModal from './MarkDispatchedModal';
+import EditTransporterModal from './EditTransporterModal';
 import ShareDispatchListModal from './ShareDispatchListModal';
 import {
   getCanonicalRequirementItems,
@@ -158,12 +160,26 @@ const TransportDetailsBox = ({ details, compact = false }) => {
 
 
 // --- SL-REQUIREMENTS-TRANSPORTER-COLUMN-01: Transporter (Last Used) Cell Component ---
-const TransporterCell = ({ info }) => {
+const TransporterCell = ({ info, onEdit = null }) => {
   if (!info || !info.hasDetails) {
     return (
-      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--text-muted)', fontSize: '0.82rem' }}>
-        <Truck size={14} style={{ opacity: 0.45 }} />
-        <span>{info?.fallbackMessage || (info?.isDispatched ? 'Transport details unavailable' : 'No transporter history')}</span>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', color: 'var(--text-muted)', fontSize: '0.82rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+          <Truck size={14} style={{ opacity: 0.45 }} />
+          <span>{info?.fallbackMessage || (info?.isDispatched ? 'Transport details unavailable' : 'No transporter history')}</span>
+        </div>
+        {info?.isDispatched && info?.dispatchId && onEdit && (
+          <button
+            type="button"
+            onClick={(e) => { e.stopPropagation(); onEdit(); }}
+            className="btn-icon"
+            title="Edit transporter details"
+            aria-label="Edit transporter details"
+            style={{ padding: '4px', color: '#2563EB', flexShrink: 0 }}
+          >
+            <Edit size={13} />
+          </button>
+        )}
       </div>
     );
   }
@@ -184,16 +200,30 @@ const TransporterCell = ({ info }) => {
           <Truck size={14} style={{ color: '#16A34A' }} />
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-          <span style={{
-            fontWeight: 600,
-            fontSize: '0.88rem',
-            color: 'var(--text-primary)',
-            whiteSpace: 'nowrap',
-            overflow: 'hidden',
-            textOverflow: 'ellipsis'
-          }}>
-            {info.transporterName || 'Transporter'}
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+            <span style={{
+              fontWeight: 600,
+              fontSize: '0.88rem',
+              color: 'var(--text-primary)',
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis'
+            }}>
+              {info.transporterName || 'Transporter'}
+            </span>
+            {info.isDispatched && info.dispatchId && onEdit && (
+              <button
+                type="button"
+                onClick={(e) => { e.stopPropagation(); onEdit(); }}
+                className="btn-icon"
+                title="Edit transporter details"
+                aria-label="Edit transporter details"
+                style={{ padding: '3px', color: '#2563EB', flexShrink: 0 }}
+              >
+                <Edit size={13} />
+              </button>
+            )}
+          </div>
           {info.mobileNumber ? (
             <a
               href={`tel:${info.mobileNumber}`}
@@ -302,6 +332,11 @@ export default function RequirementList() {
   const [reqToDispatch, setReqToDispatch] = useState(null);
   const [isDispatching, setIsDispatching] = useState(false);
   const [transporterOptions, setTransporterOptions] = useState([]);
+
+  // CRM-DISPATCH-EDIT-01: Inline transporter edit modal state
+  const [editTransporterModalOpen, setEditTransporterModalOpen] = useState(false);
+  const [reqToEditTransporter, setReqToEditTransporter] = useState(null);
+  const [isSavingTransporterEdit, setIsSavingTransporterEdit] = useState(false);
 
   const [reqToUndispatch, setReqToUndispatch] = useState(null);
   const [isUndispatching, setIsUndispatching] = useState(false);
@@ -493,7 +528,7 @@ export default function RequirementList() {
               .in('requirement_id', chunk),
             supabase
               .from('requirement_dispatches')
-              .select('id, requirement_id, transporter_name, driver_mobile, dispatch_date, quantity, unit, status, created_at')
+              .select('id, requirement_id, transporter_name, driver_mobile, dispatch_date, quantity, unit, status, created_at, updated_at')
               .in('requirement_id', chunk)
               .not('status', 'in', '("Cancelled","Voided","Deleted","Reversed")')
               .order('dispatch_date', { ascending: false })
@@ -818,6 +853,81 @@ export default function RequirementList() {
       setToast({ type: 'error', message: errMsg });
     } finally {
       setIsDispatching(false);
+    }
+  };
+
+  // --- CRM-DISPATCH-EDIT-01: Inline Transporter Name & Mobile Edit Flow ---
+  const openEditTransporterModal = (req) => {
+    if (!req?.transporter_info?.dispatchId) return;
+    setReqToEditTransporter(req);
+    setEditTransporterModalOpen(true);
+  };
+
+  const closeEditTransporterModal = () => {
+    if (isSavingTransporterEdit) return;
+    setEditTransporterModalOpen(false);
+    setReqToEditTransporter(null);
+  };
+
+  const handleSaveTransporterEdit = async (sanitizedTransport, setModalError) => {
+    if (!reqToEditTransporter?.transporter_info?.dispatchId) return;
+    setIsSavingTransporterEdit(true);
+    try {
+      const { data: session } = await supabase.auth.getSession();
+      const result = await updateDispatchTransporter(supabase, {
+        dispatchId: reqToEditTransporter.transporter_info.dispatchId,
+        requirementId: reqToEditTransporter.id,
+        transporterName: sanitizedTransport.transporterName,
+        mobileNumber: sanitizedTransport.mobileNumber,
+        expectedUpdatedAt: reqToEditTransporter.transporter_info.updatedAt || null,
+        userProfile,
+        sessionUser: session?.session?.user,
+      });
+
+      const updatedDispatch = result.dispatch;
+      // Update ONLY the exact requirement/dispatch record in local state
+      setRequirements(prev => prev.map(r => {
+        if (r.id !== reqToEditTransporter.id) return r;
+        const nextDispatches = (r.dispatches || []).map(d =>
+          d.id === updatedDispatch.id ? { ...d, ...updatedDispatch } : d
+        );
+        return {
+          ...r,
+          dispatches: nextDispatches,
+          transport_details: {
+            ...(r.transport_details || {}),
+            hasDetails: true,
+            transporterName: updatedDispatch.transporter_name,
+            mobileNumber: updatedDispatch.driver_mobile,
+            dispatchId: updatedDispatch.id,
+            updatedAt: updatedDispatch.updated_at || null,
+          },
+          transporter_info: {
+            ...(r.transporter_info || {}),
+            hasDetails: true,
+            transporterName: updatedDispatch.transporter_name,
+            mobileNumber: updatedDispatch.driver_mobile,
+            dispatchId: updatedDispatch.id,
+            updatedAt: updatedDispatch.updated_at || null,
+          },
+        };
+      }));
+
+      setToast({
+        type: 'success',
+        message: `Transporter updated to ${updatedDispatch.transporter_name} (${updatedDispatch.driver_mobile}).`,
+      });
+      setEditTransporterModalOpen(false);
+      setReqToEditTransporter(null);
+    } catch (err) {
+      console.error('CRM-DISPATCH-EDIT-01 Update Error:', err);
+      const errMsg = err?.message || 'Could not update transporter details. Please try again.';
+      if (typeof setModalError === 'function') {
+        setModalError(errMsg);
+      }
+      setToast({ type: 'error', message: errMsg });
+    } finally {
+      setIsSavingTransporterEdit(false);
     }
   };
 
@@ -1448,7 +1558,7 @@ export default function RequirementList() {
                                         )}
                                       </td>
                                       <td rowSpan={rowCount} style={{padding: '10px 12px', verticalAlign: 'top'}}>
-                                        <TransporterCell info={req.transporter_info} />
+                                        <TransporterCell info={req.transporter_info} onEdit={() => openEditTransporterModal(req)} />
                                       </td>
                                       <td rowSpan={rowCount} style={{padding: '10px 12px', verticalAlign: 'top'}}>
                                         <div style={{display: 'flex', alignItems: 'center', gap: '6px'}}>
@@ -1662,7 +1772,7 @@ export default function RequirementList() {
                         <div style={{ fontSize: '0.72rem', fontWeight: 600, color: isDispatched ? '#1E40AF' : '#166534', marginBottom: '3px' }}>
                           Transporter {req.transporter_info?.isSuggested ? '(Last Used)' : ''}
                         </div>
-                        <TransporterCell info={req.transporter_info} />
+                        <TransporterCell info={req.transporter_info} onEdit={() => openEditTransporterModal(req)} />
                       </div>
                       {isPartiallyDispatched && !isDispatched && (
                         <div style={{ fontSize: '0.8rem', padding: '6px 10px', background: '#ECFDF5', borderRadius: '4px', border: '1px solid #D1FAE5', color: '#065F46', display: 'flex', justifyContent: 'space-between', marginTop: '8px' }}>
@@ -1784,6 +1894,16 @@ export default function RequirementList() {
           onConfirm={handleConfirmDispatch}
           isDispatching={isDispatching}
           transporterOptions={transporterOptions}
+        />
+      )}
+      {/* Edit Transporter Modal (CRM-DISPATCH-EDIT-01) */}
+      {editTransporterModalOpen && reqToEditTransporter && (
+        <EditTransporterModal
+          isOpen={editTransporterModalOpen}
+          req={reqToEditTransporter}
+          onClose={closeEditTransporterModal}
+          onSave={handleSaveTransporterEdit}
+          isSaving={isSavingTransporterEdit}
         />
       )}
       {/* Undispatch Modal */}
