@@ -11,6 +11,7 @@ import ConvertLeadModal from '../../components/ConvertLeadModal';
 import SectionErrorBoundary from '../../components/SectionErrorBoundary';
 import CustomerCommunicationPanel from '../../components/CustomerCommunicationPanel';
 import CustomerCommunicationTimeline from '../../components/CustomerCommunicationTimeline';
+import CustomerTransporterHistoryTab from '../../components/CustomerTransporterHistoryTab';
 
 export default function CustomerView({ isLeadMode = false }) {
   const { id } = useParams();
@@ -1139,6 +1140,11 @@ Please contact this customer and update Contact Information in CRM.`;
             Requirements <span style={{ marginLeft: '0.25rem', opacity: 0.6 }}>{requirements.length}</span>
           </button>
         )}
+        {!isLeadMode && (
+          <button className={`cv-tab ${activeTab==='transporterHistory'?'active':''}`} onClick={() => setActiveTab('transporterHistory')}>
+            Transporter History
+          </button>
+        )}
         <button className={`cv-tab ${activeTab==='followups'?'active':''}`} onClick={() => setActiveTab('followups')}>
           Follow-ups <span style={{ marginLeft: '0.25rem', opacity: 0.6 }}>{followUps.length}</span>
         </button>
@@ -2086,6 +2092,10 @@ Please contact this customer and update Contact Information in CRM.`;
 
       {activeTab === 'calls' && !isLeadMode && (
         <CustomerCommunicationTimeline partyId={id} />
+      )}
+
+      {activeTab === 'transporterHistory' && !isLeadMode && (
+        <CustomerTransporterHistoryTab customerId={id} requirements={requirements} />
       )}
 
     </div>

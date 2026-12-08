@@ -1,0 +1,41 @@
+================================================================================
+LABOURHISAAB ANDROID RELEASE BUILD REPORT
+Sprint: LH-APK-RELEASE-STATUS-FIX-01
+================================================================================
+
+Build Date & Time : 2026-12-07 11:18 IST
+Build System      : Gradle 9.3.1 (React Native / Expo bare workflow, assembleRelease)
+Package ID        : com.shubhlabh.labourhisaab
+Version Name      : 1.0.0
+Version Code      : 1
+Build Variant     : Release (non-debuggable; embedded Hermes JS bundle of 2915 modules)
+
+APK Output Path   : D:\ShubhLabhCRM\LabourHisaab\release\LabourHisaab-STATUS-FIX-01.apk
+APK File Size     : 33,280,207 bytes (~31.74 MB)
+APK SHA-256       : 451261F35503A4916F44D88E3B32B523A766203060966E5AD5CC655B05F98787
+
+Signing Status    : Verified (APK Signature Scheme v2: true)
+                    Signed with existing project keystore configured in
+                    LabourHisaab/android/app/build.gradle (signingConfigs.debug:
+                    CN=Android Debug, SHA-256 cert fac61745dc0903786fb9ede62a962b399f7348f0bb6f899b8332667591033b9c).
+                    No dedicated production upload keystore is configured in the repo.
+
+Included Changes (LH-LABOUR-STATUS-MAPPING-FIX-01):
+  - LabourHisaab/src/services/CloudSync.js (preserves serverId UUID in labourerFromServer)
+  - LabourHisaab/src/utils/calculations.js (buildDayStatusMap & applySingleLabourerDayStatus)
+  - LabourHisaab/src/context/LabourHisaabContext.js (ref-backed state, UUID resolution, offline queue, no master mutation)
+  - LabourHisaab/src/screens/LabourListScreen.js (per-ID togglingIds lock)
+
+Automated Test Results:
+  - Command: node LabourHisaab/tests/run_all_suites.mjs
+  - Result : 20 PASSED, 0 FAILED (includes test_lh_labour_status_mapping_fix_01.mjs)
+
+Device Installation & Launch Status:
+  - Device : e0d9da95 (connected via ADB)
+  - Install: adb -s e0d9da95 install -r -> Performing Streamed Install: Success (in-place upgrade preserving local data)
+  - Launch : Launched com.shubhlabh.labourhisaab; 0 ReactNativeJS / AndroidRuntime / FATAL errors in logcat.
+  - Note   : Interactive UI tapping for Rahul/Amit & Daily Payment on the physical screen was not automated via UIAutomator in this step.
+
+Known Limitations:
+  - Release buildType in android/app/build.gradle currently uses the repo's existing debug.keystore signingConfig (no separate production keystore present in repo).
+================================================================================

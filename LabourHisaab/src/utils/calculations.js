@@ -225,6 +225,82 @@ export function isLabourerActiveOnDay(dayStatusMap = {}, contractorId, workDate,
 }
 
 /**
+ * Builds a fast lookup map from a dayStatusList array.
+ */
+export function buildDayStatusMap(dayStatusList = []) {
+  const m = {};
+  (dayStatusList || []).forEach(item => {
+    if (item && item.id) m[item.id] = item.isActive;
+  });
+  return m;
+}
+
+/**
+ * Pure, immutable single-labourer date-specific status update (LH-LABOUR-STATUS-MAPPING-FIX-01).
+ * Keyed strictly by permanent labourer ID + workDate + contractorId (never array index or name).
+ * Leaves every other labourer and every other historical date completely untouched.
+ */
+export function applySingleLabourerDayStatus({
+  dayStatusList = [],
+  contractorId = null,
+  date,
+  labourer,
+  isActive,
+  updatedAt = new Date().toISOString(),
+}) {
+  if (!labourer || !labourer.id) {
+    throw new Error('Valid labourer with permanent id is required.');
+  }
+  const targetDate = String(date || '').slice(0, 10);
+  if (!targetDate) {
+    throw new Error('Valid work date is required.');
+  }
+  const idStr = String(labourer.id);
+  const labUuid = labourer.serverId
+    || (idStr.includes('-') && idStr.length === 36 ? idStr : null);
+  const nextActive = Boolean(isActive);
+
+  const upsertItem = (list, item) => {
+    const idx = list.findIndex(x => x && x.id === item.id);
+    if (idx === -1) return [...list, item];
+    const copy = [...list];
+    copy[idx] = { ...copy[idx], ...item };
+    return copy;
+  };
+
+  let nextList = [...(dayStatusList || [])];
+  const entriesToUpsert = [
+    { id: makeDayStatusKey(contractorId, targetDate, idStr), contractorId: contractorId || null, labourerId: idStr },
+    { id: makeDayStatusKey('ALL', targetDate, idStr), contractorId: 'ALL', labourerId: idStr },
+    { id: `${targetDate}_${idStr}`, contractorId: contractorId || null, labourerId: idStr },
+  ];
+  if (labUuid && labUuid !== idStr) {
+    entriesToUpsert.push(
+      { id: makeDayStatusKey(contractorId, targetDate, labUuid), contractorId: contractorId || null, labourerId: labUuid },
+      { id: makeDayStatusKey('ALL', targetDate, labUuid), contractorId: 'ALL', labourerId: labUuid },
+      { id: `${targetDate}_${labUuid}`, contractorId: contractorId || null, labourerId: labUuid }
+    );
+  }
+
+  for (const spec of entriesToUpsert) {
+    nextList = upsertItem(nextList, {
+      id: spec.id,
+      contractorId: spec.contractorId,
+      date: targetDate,
+      labourerId: spec.labourerId,
+      isActive: nextActive,
+      updatedAt,
+    });
+  }
+
+  return {
+    nextDayStatusList: nextList,
+    nextDayStatusMap: buildDayStatusMap(nextList),
+    nextActive,
+  };
+}
+
+/**
  * Distributes an entry's total amount among participating active labourers with exact penny rounding.
  * Inactive labourers receive ₹0. If all labourers are inactive, allocates ₹0 without divide-by-zero.
  */

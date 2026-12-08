@@ -19,7 +19,8 @@ const suites = [
   'LabourHisaab/tests/test_lh_daily_expense_default_zero_01.mjs',
   'LabourHisaab/tests/test_lh_offline_sync_recovery_01.mjs',
   'LabourHisaab/tests/test_lh_daily_payment_crash_fix_01.mjs',
-  'LabourHisaab/tests/test_lh_sync_database_repair_01.mjs'
+  'LabourHisaab/tests/test_lh_sync_database_repair_01.mjs',
+  'LabourHisaab/tests/test_lh_labour_status_mapping_fix_01.mjs'
 ];
 
 let totalPassed = 0;

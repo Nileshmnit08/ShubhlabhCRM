@@ -161,6 +161,7 @@ const TYPE_FOR_UNIT = { per_100_kg: 'weight', per_bag: 'bag', per_batch: 'batch'
 /** Device labourer fields from a server labourer row. */
 export const labourerFromServer = (row) => ({
   id: String(row.local_id),
+  ...(row.id ? { serverId: String(row.id) } : {}),
   name: row.name,
   phone: row.phone || '',
   role: row.role || 'सामान्य मजदूर',

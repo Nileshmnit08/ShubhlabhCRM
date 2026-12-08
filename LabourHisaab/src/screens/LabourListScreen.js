@@ -74,7 +74,7 @@ export default function LabourListScreen({ navigation }) {
   const [newNotes, setNewNotes] = useState('');
   const [newIsActive, setNewIsActive] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [togglingId, setTogglingId] = useState(null);
+  const [togglingIds, setTogglingIds] = useState({});
 
   // Form state for Rename
   const [renameValue, setRenameValue] = useState('');
@@ -163,9 +163,9 @@ export default function LabourListScreen({ navigation }) {
     Alert.alert('नाम अपडेट हुआ', `मजदूर का नाम बदलकर "${renameValue.trim()}" कर दिया गया। आईडी (${targetLabourer.id}) व इतिहास सुरक्षित है।`);
   };
 
-  // Handler: Direct Active/Inactive Toggle (LH-LABOUR-LIFECYCLE-FIX-03)
+  // Handler: Direct Active/Inactive Toggle (LH-LABOUR-LIFECYCLE-FIX-03 / LH-LABOUR-STATUS-MAPPING-FIX-01)
   const handleToggleStatus = async (lab) => {
-    if (togglingId) return; // Prevent duplicate rapid requests (TEST J)
+    if (togglingIds[lab.id]) return; // Prevent duplicate rapid requests for this same labourer
     if (lab.joinDate && selectedDate < lab.joinDate) {
       Alert.alert(
         'अमान्य तारीख',
@@ -173,7 +173,7 @@ export default function LabourListScreen({ navigation }) {
       );
       return;
     }
-    setTogglingId(lab.id);
+    setTogglingIds(prev => ({ ...prev, [lab.id]: true }));
     try {
       const nextActive = await toggleLabourerStatus(lab.id, selectedDate);
       Alert.alert(
@@ -184,7 +184,11 @@ export default function LabourListScreen({ navigation }) {
       console.error('[LH-MAZDOOR] Status toggle error:', err);
       Alert.alert('स्थिति अपडेट विफल', err?.message || 'मजदूर की स्थिति अपडेट नहीं हो सकी।');
     } finally {
-      setTogglingId(null);
+      setTogglingIds(prev => {
+        const next = { ...prev };
+        delete next[lab.id];
+        return next;
+      });
     }
   };
 
@@ -360,16 +364,16 @@ export default function LabourListScreen({ navigation }) {
                       style={[
                         styles.actionPill,
                         isLabActive ? styles.statusActivePill : styles.statusInactivePill,
-                        togglingId === lab.id && styles.actionPillBusy,
+                        togglingIds[lab.id] && styles.actionPillBusy,
                       ]}
                       onPress={() => handleToggleStatus(lab)}
-                      disabled={togglingId === lab.id}
+                      disabled={Boolean(togglingIds[lab.id])}
                       activeOpacity={0.7}
                       hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                       accessibilityRole="button"
                       accessibilityLabel={`${lab.name} को ${isLabActive ? 'निष्क्रिय' : 'सक्रिय'} करें`}
                     >
-                      {togglingId === lab.id ? (
+                      {togglingIds[lab.id] ? (
                         <ActivityIndicator
                           size="small"
                           color={isLabActive ? theme.colors.successDark : '#4B5563'}

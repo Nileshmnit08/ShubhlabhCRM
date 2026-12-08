@@ -24,6 +24,8 @@ import {
   calculatePeriodReport,
   calculateWorkEntry,
   makeDayStatusKey,
+  buildDayStatusMap,
+  applySingleLabourerDayStatus,
   isLabourerActiveOnDay,
   distributeDayWorkAllocation,
   redistributeDailyWorkAllocations,
@@ -775,6 +777,7 @@ export function LabourHisaabProvider({ children }) {
       updatedAt: new Date().toISOString(),
     };
     const nextDayStatusList = upsertById(dayStatusList, statusItem);
+    dayStatusListRef.current = nextDayStatusList;
     setDayStatusList(nextDayStatusList);
     deviceStore.saveList(STORAGE_KEYS.dayStatus, nextDayStatusList).catch(() => {});
 
@@ -851,99 +854,132 @@ export function LabourHisaabProvider({ children }) {
   };
 
   const toggleLabourerStatus = async (id, date = selectedDate) => {
+    const targetDate = String(date || selectedDate).slice(0, 10);
     const lab = allLabourers.find(l => l.id === id);
-    if (lab && lab.joinDate && date && lab.joinDate > date) {
+    if (!lab) {
+      throw new Error('मजदूर नहीं मिला।');
+    }
+    if (lab.joinDate && targetDate && lab.joinDate > targetDate) {
       throw new Error(`मजदूर के कार्य प्रारंभ तारीख (${lab.joinDate}) से पहले की तारीख पर स्थिति नहीं बदली जा सकती।`);
     }
-    const currentActive = isLabourerActiveOnDate(id, date);
+
+    // Read latest ref-backed map so consecutive toggles never read stale state
+    const liveMap = buildDayStatusMap(dayStatusListRef.current);
+    const currentActive = isLabourerActiveOnDay(
+      liveMap,
+      scope.activeId,
+      targetDate,
+      lab,
+      lab.isActive ?? true
+    );
     const nextActive = !currentActive;
-    const labUuid = lab?.serverId || (String(id).includes('-') && String(id).length === 36 ? id : null);
-    const targetLabId = labUuid || String(id);
-    const statusKey = makeDayStatusKey(scope.activeId, date, id);
-    const wildcardKey = makeDayStatusKey('ALL', date, id);
-    const shortKey = `${date}_${id}`;
+    const nowIso = new Date().toISOString();
 
-    const statusItem = {
-      id: statusKey,
-      contractorId: scope.activeId || null,
-      date,
-      labourerId: id,
+    const { nextDayStatusList, nextDayStatusMap } = applySingleLabourerDayStatus({
+      dayStatusList: dayStatusListRef.current,
+      contractorId: scope.activeId,
+      date: targetDate,
+      labourer: lab,
       isActive: nextActive,
-      updatedAt: new Date().toISOString(),
-    };
+      updatedAt: nowIso,
+    });
 
-    let nextDayStatusList = upsertById(dayStatusList, statusItem);
-    nextDayStatusList = upsertById(nextDayStatusList, { ...statusItem, id: wildcardKey, contractorId: 'ALL' });
-    if (labUuid) {
-      nextDayStatusList = upsertById(nextDayStatusList, { ...statusItem, id: makeDayStatusKey(scope.activeId, date, labUuid), labourerId: labUuid });
-      nextDayStatusList = upsertById(nextDayStatusList, { ...statusItem, id: makeDayStatusKey('ALL', date, labUuid), contractorId: 'ALL', labourerId: labUuid });
-    }
+    // Synchronously update ref before state setter so rapid/consecutive calls see the latest list
+    dayStatusListRef.current = nextDayStatusList;
+    dayStatusListRef.current = nextDayStatusList;
     setDayStatusList(nextDayStatusList);
 
     // Persist day-wise status to durable device storage
-    deviceStore.saveList(STORAGE_KEYS.dayStatus, nextDayStatusList).catch(err => {
+    await deviceStore.saveList(STORAGE_KEYS.dayStatus, nextDayStatusList).catch(err => {
       console.warn('[LH-STORAGE] dayStatus save failed:', err);
     });
-
-    // Synchronize to Supabase if signed in and contractor selected
-    if (isCloudConfigured && cloudUserRef.current && scope.activeId) {
-      try {
-        const { error: rpcErr } = await supabase.rpc('lh_set_labourer_day_status', {
-          p_contractor: scope.activeId,
-          p_work_date: date,
-          p_labourer_id: targetLabId,
-          p_is_active: nextActive,
-          p_reason: 'Mobile app status toggle',
-        });
-        if (rpcErr) {
-          console.warn('[LH-SUPABASE] lh_set_labourer_day_status RPC error, falling back:', rpcErr);
-          if (labUuid) {
-            await supabase.from('labour_daily_labourer_status').upsert({
-              contractor_id: scope.activeId,
-              work_date: date,
-              labourer_id: labUuid,
-              is_active: nextActive,
-              updated_at: new Date().toISOString(),
-            }, { onConflict: 'contractor_id,work_date,labourer_id' });
-          }
-        }
-      } catch (cloudErr) {
-        console.warn('[LH-SUPABASE] Sync error during toggle:', cloudErr);
-      }
-    }
-
-    // Also update in-memory database service
-    labourDatabaseService.toggleLabourerActive(id).catch(() => {});
-
-    // Create updated map for immediate synchronous redistribution
-    const updatedMap = {
-      ...dayStatusMap,
-      [statusKey]: nextActive,
-      [wildcardKey]: nextActive,
-      [shortKey]: nextActive,
-    };
-    if (labUuid) {
-      updatedMap[makeDayStatusKey(scope.activeId, date, labUuid)] = nextActive;
-      updatedMap[makeDayStatusKey('ALL', date, labUuid)] = nextActive;
-      updatedMap[`${date}_${labUuid}`] = nextActive;
-    }
 
     // Redistribute day's work entries across all active labourers (LH-HISTORICAL-DAILY-REDISTRIBUTION-AUDIT-12)
     const redistributedEntries = redistributeDailyWorkAllocations({
       workEntries: allWorkEntries,
-      date,
+      date: targetDate,
       contractorId: scope.activeId,
-      dayStatusMap: updatedMap,
+      dayStatusMap: nextDayStatusMap,
       labourers: allLabourers,
     });
 
-    const dayEntries = redistributedEntries.filter(e => e.date === date && inScopeNow(e));
+    const dayEntries = redistributedEntries.filter(e => e.date === targetDate && inScopeNow(e));
     if (dayEntries.length > 0) {
       for (const entry of dayEntries) {
-        await repo.upsert({ ...entry, updatedAt: new Date().toISOString() });
+        await repo.upsert({ ...entry, updatedAt: nowIso });
         labourDatabaseService.updateWorkEntry(entry.id, entry).catch(() => {});
       }
       showSaved(repo.list());
+    }
+
+    // Synchronize to Supabase if signed in and contractor selected; otherwise queue offline
+    let syncedToDb = false;
+    if (isCloudConfigured && cloudUserRef.current && scope.activeId) {
+      try {
+        let labUuid = lab.serverId || (String(id).includes('-') && String(id).length === 36 ? String(id) : null);
+        if (!labUuid) {
+          const { data: srvLab } = await supabase
+            .from('labourers')
+            .select('id')
+            .eq('contractor_id', scope.activeId)
+            .eq('local_id', String(id))
+            .maybeSingle();
+          if (srvLab?.id) labUuid = String(srvLab.id);
+        }
+
+        if (labUuid) {
+          const { error: rpcErr } = await supabase.rpc('lh_set_labourer_day_status', {
+            p_contractor: scope.activeId,
+            p_work_date: targetDate,
+            p_labourer_id: labUuid,
+            p_is_active: nextActive,
+            p_reason: 'Mobile app status toggle',
+          });
+          if (!rpcErr) {
+            syncedToDb = true;
+          } else {
+            console.warn('[LH-SUPABASE] lh_set_labourer_day_status RPC error, falling back:', rpcErr);
+            const { error: upErr } = await supabase.from('labour_daily_labourer_status').upsert({
+              contractor_id: scope.activeId,
+              work_date: targetDate,
+              labourer_id: labUuid,
+              is_active: nextActive,
+              reason: 'Mobile app status toggle',
+              updated_at: nowIso,
+            }, { onConflict: 'contractor_id,work_date,labourer_id' });
+            if (!upErr) syncedToDb = true;
+          }
+        }
+      } catch (cloudErr) {
+        console.warn('[LH-SUPABASE] Sync error during toggle (queued offline):', cloudErr);
+      }
+    }
+
+    if (!syncedToDb) {
+      const targetCId = scope.activeId || cloudContractorRef.current || null;
+      const selectedIdsForDate = allLabourers
+        .filter(l => {
+          if (!inScopeNow(l)) return false;
+          const jd = l.joinDate || l.join_date || l.joining_date;
+          if (jd && targetDate && jd > targetDate) return false;
+          return isLabourerActiveOnDay(nextDayStatusMap, scope.activeId, targetDate, l, l.isActive ?? true);
+        })
+        .map(l => String(l.id));
+      const queueItem = {
+        id: `${targetCId || 'local'}|${targetDate}`,
+        contractorId: targetCId,
+        date: targetDate,
+        selectedIds: selectedIdsForDate,
+        reason: 'Mobile app status toggle',
+        status: 'pending',
+        error: null,
+        updatedAt: nowIso,
+      };
+      const nextQueue = upsertById(dayStatusSyncQueueRef.current || [], queueItem);
+      dayStatusSyncQueueRef.current = nextQueue;
+      setDayStatusSyncQueue(nextQueue);
+      deviceStore.saveList(STORAGE_KEYS.dayStatusSyncQueue, nextQueue).catch(() => {});
+      checkConnectivity().catch(() => {});
     }
 
     return nextActive;
@@ -966,7 +1002,7 @@ export function LabourHisaabProvider({ children }) {
     const nowIso = new Date().toISOString();
 
     let nextDayStatusList = [...(dayStatusListRef.current || [])];
-    const updatedMap = { ...dayStatusMap };
+    const updatedMap = buildDayStatusMap(nextDayStatusList);
 
     for (const lab of eligibleLabourers) {
       const isSelected = selectedSet.has(String(lab.id));
@@ -999,6 +1035,7 @@ export function LabourHisaabProvider({ children }) {
       }
     }
 
+    dayStatusListRef.current = nextDayStatusList;
     setDayStatusList(nextDayStatusList);
     await deviceStore.saveList(STORAGE_KEYS.dayStatus, nextDayStatusList).catch(err => {
       console.warn('[LH-STORAGE] dayStatus save failed:', err);
