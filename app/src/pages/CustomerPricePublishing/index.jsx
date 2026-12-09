@@ -24,6 +24,8 @@ import {
 } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
 import WhatsAppPriceRequestModal from './components/WhatsAppPriceRequestModal';
+import BulkMaterialPriceTable from './components/BulkMaterialPriceTable';
+import { buildBulkPublishItems } from './utils/bulkPriceEntry';
 
 const INITIAL_MATERIALS = [
   'Khal', 'Makka Daliya', 'Jaggery', 'Oil', 'Chana Churi', 
@@ -63,6 +65,7 @@ export default function CustomerPricePublishing() {
   const { userProfile } = React.useContext(AuthContext);
   const [loading, setLoading] = useState(true);
   const [materials, setMaterials] = useState([]);
+  const [allRawMaterials, setAllRawMaterials] = useState([]);
   const [latestPrices, setLatestPrices] = useState({});
   const [previousPrices, setPreviousPrices] = useState({});
   const [formData, setFormData] = useState({});
@@ -96,14 +99,16 @@ export default function CustomerPricePublishing() {
       const { data: rmData, error: rmError } = await supabase
         .from('raw_materials')
         .select('id, name_en, name_hi')
-        .in('name_en', INITIAL_MATERIALS)
-        .eq('active', true);
+        .eq('active', true)
+        .order('name_en');
 
       if (rmError) throw rmError;
 
+      setAllRawMaterials(rmData || []);
+
       // Maintain consistent order as defined in INITIAL_MATERIALS
       const orderedMaterials = INITIAL_MATERIALS.map(name => 
-        rmData.find(rm => rm.name_en === name)
+        (rmData || []).find(rm => rm.name_en === name)
       ).filter(Boolean);
 
       setMaterials(orderedMaterials);
@@ -322,6 +327,35 @@ export default function CustomerPricePublishing() {
         remarks: ''
       }
     }));
+  };
+
+  const handlePublishBulkRows = (bulkRows) => {
+    const { publishItems, unmappedNames } = buildBulkPublishItems({
+      rows: bulkRows,
+      allMaterials: allRawMaterials,
+      latestPrices,
+      effectiveDate: batchDate,
+    });
+
+    if (publishItems.length === 0) {
+      showMessage(
+        'error',
+        unmappedNames.length > 0
+          ? `No rows matched an active Raw Material master record (${unmappedNames.join(', ')}). Please link each row to a master material.`
+          : 'No valid prices found to publish.'
+      );
+      return;
+    }
+
+    if (unmappedNames.length > 0) {
+      showMessage(
+        'info',
+        `Matched ${publishItems.length} materials. Unlinked rows skipped: ${unmappedNames.join(', ')}.`
+      );
+    }
+
+    setPendingPublishItems(publishItems);
+    setShowConfirmModal(true);
   };
 
   // Open Publish Review Dialog
@@ -661,6 +695,13 @@ export default function CustomerPricePublishing() {
           </button>
         </div>
       )}
+
+      {/* ─── BULK MATERIAL-WISE PACKING & PER-KG RATE ENTRY ───────────── */}
+      <BulkMaterialPriceTable
+        allMaterials={allRawMaterials}
+        onPublishRows={handlePublishBulkRows}
+        saving={saving}
+      />
 
       {/* ─── SUMMARY KPI CARDS ────────────────────────────────────────── */}
       <div style={{
