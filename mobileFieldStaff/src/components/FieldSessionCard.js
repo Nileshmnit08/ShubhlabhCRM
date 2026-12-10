@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator, Alert } from 'react-native';
-import { MaterialIcons } from '@expo/vector-icons';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import * as Location from 'expo-location';
-import { colors, typography, rounded, elevation } from '../theme/tokens';
+import { typography, rounded, elevation, homeColors } from '../theme/tokens';
 import { supabase } from '../lib/supabase';
 import { SyncService } from '../services/SyncService';
 import { startBackgroundLocationTracking, stopBackgroundLocationTracking, getDestinationStateKey } from '../services/BackgroundLocationService';
@@ -194,8 +194,8 @@ export function FieldSessionCard() {
 
   if (isLoading) {
     return (
-      <View style={[styles.card, elevation.level1, { alignItems: 'center', justifyContent: 'center' }]}>
-        <ActivityIndicator size="small" color={colors.primary} />
+      <View style={[styles.card, elevation.level2, styles.center]}>
+        <ActivityIndicator size="small" color={homeColors.onNavy} />
       </View>
     );
   }
@@ -203,87 +203,61 @@ export function FieldSessionCard() {
   if (activeSession) {
     const startedTime = new Date(activeSession.started_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     return (
-      <View style={[styles.card, elevation.level1]}>
-        <View style={styles.activeHeader}>
+      <View style={[styles.card, elevation.level2]}>
+        <View style={styles.header}>
           <View style={styles.dot} />
-          <Text style={styles.activeTitle}>FIELD SESSION ACTIVE</Text>
+          <View style={styles.headerText}>
+            <Text style={styles.title}>Field session active</Text>
+            <Text style={styles.subtitle}>Started: {startedTime}</Text>
+          </View>
         </View>
-        <Text style={styles.startedText}>Started: {startedTime}</Text>
-        <TouchableOpacity 
-          style={styles.endBtn} 
+        <TouchableOpacity
+          style={styles.endBtn}
           onPress={handleEndSession}
           disabled={isProcessing}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: isProcessing, busy: isProcessing }}
         >
-          {isProcessing ? <ActivityIndicator size="small" color={colors.onPrimary} /> : <Text style={styles.btnText}>END FIELD SESSION</Text>}
+          {isProcessing ? <ActivityIndicator size="small" color={homeColors.navy} /> : <Text style={styles.endBtnText}>END FIELD SESSION</Text>}
         </TouchableOpacity>
       </View>
     );
   }
 
   return (
-    <View style={[styles.card, elevation.level1]}>
-      <TouchableOpacity 
-        style={styles.startBtn} 
+    <View style={[styles.card, elevation.level2]}>
+      <View style={styles.header}>
+        <MaterialCommunityIcons name="map-outline" size={24} color={homeColors.onNavy} />
+        <View style={styles.divider} />
+        <View style={styles.headerText}>
+          <Text style={styles.title}>Field work plan</Text>
+          <Text style={styles.subtitle}>Plan routes, log visits, and keep moving.</Text>
+        </View>
+      </View>
+      <TouchableOpacity
+        style={styles.startBtn}
         onPress={handleStartSession}
         disabled={isProcessing}
+        accessibilityRole="button"
+        accessibilityState={{ disabled: isProcessing, busy: isProcessing }}
       >
-        {isProcessing ? <ActivityIndicator size="small" color={colors.primary} /> : <Text style={styles.startBtnText}>START FIELD SESSION</Text>}
+        {isProcessing ? <ActivityIndicator size="small" color={homeColors.onNavy} /> : <Text style={styles.startBtnText}>START FIELD SESSION</Text>}
       </TouchableOpacity>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  card: {
-    backgroundColor: colors.surface,
-    borderRadius: rounded.lg,
-    padding: 16,
-    marginBottom: 24,
-    borderWidth: 1,
-    borderColor: colors.outlineVariant,
-  },
-  startBtn: {
-    paddingVertical: 14,
-    alignItems: 'center',
-    backgroundColor: colors.primary,
-    borderRadius: rounded.md,
-  },
-  startBtnText: {
-    ...typography.labelLg,
-    color: colors.onPrimary,
-    fontWeight: 'bold',
-  },
-  activeHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  dot: {
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    backgroundColor: colors.primary,
-    marginRight: 8,
-  },
-  activeTitle: {
-    ...typography.labelLg,
-    color: colors.primary,
-    fontWeight: 'bold',
-  },
-  startedText: {
-    ...typography.bodyMd,
-    color: colors.onSurfaceVariant,
-    marginBottom: 16,
-  },
-  endBtn: {
-    paddingVertical: 14,
-    alignItems: 'center',
-    backgroundColor: colors.primary,
-    borderRadius: rounded.md,
-  },
-  btnText: {
-    ...typography.labelLg,
-    color: colors.onPrimary,
-    fontWeight: 'bold',
-  },
+  card: { backgroundColor: homeColors.navyDeep, borderRadius: rounded.md, borderTopWidth: 3, borderTopColor: homeColors.blue, padding: 12, marginBottom: 10 },
+  center: { alignItems: 'center', justifyContent: 'center', minHeight: 120 },
+  header: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 10 },
+  divider: { width: 1, alignSelf: 'stretch', backgroundColor: 'rgba(255,255,255,0.22)' },
+  headerText: { flex: 1 },
+  title: { ...typography.labelLg, fontSize: 16, fontWeight: 'bold', color: homeColors.onNavy },
+  subtitle: { ...typography.bodySm, color: homeColors.onNavyMuted, marginTop: 2 },
+  dot: { width: 12, height: 12, borderRadius: 6, backgroundColor: '#34D058' },
+  startBtn: { minHeight: 48, paddingVertical: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: homeColors.blue, borderRadius: rounded.md },
+  startBtnText: { ...typography.labelLg, color: homeColors.onNavy, fontWeight: 'bold' },
+  endBtn: { minHeight: 48, paddingVertical: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: homeColors.onNavy, borderRadius: rounded.md },
+  endBtnText: { ...typography.labelLg, color: homeColors.navy, fontWeight: 'bold' },
 });

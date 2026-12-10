@@ -4,9 +4,9 @@ import React from 'react';
 import { NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
-import { MaterialIcons } from '@expo/vector-icons';
+import { MaterialIcons, MaterialCommunityIcons } from '@expo/vector-icons';
 import './src/i18n';
-import { colors } from './src/theme/tokens';
+import { colors, homeColors } from './src/theme/tokens';
 import { AuthProvider, useAuth } from './src/context/AuthContext';
 import { SyncProvider } from './src/context/SyncContext';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -78,23 +78,25 @@ function GlobalCallOverlay() {
 const Stack = createNativeStackNavigator();
 const Tab = createBottomTabNavigator();
 
+// [focused, not focused]
+const TAB_ICONS = {
+  Home: ['home', 'home-outline'],
+  Customers: ['account-group', 'account-group-outline'],
+  Nearby: ['map-marker', 'map-marker-outline'],
+  'My Work': ['clipboard-text', 'clipboard-text-outline'],
+  Messages: ['message-text', 'message-text-outline'],
+  Profile: ['account', 'account-outline'],
+};
+
 function MainTabs() {
   return (
     <Tab.Navigator
       screenOptions={({ route }) => ({
-        tabBarIcon: ({ color, size }) => {
-          let iconName;
-          if (route.name === 'Home') iconName = 'home';
-          else if (route.name === 'Customers') iconName = 'people';
-          else if (route.name === 'Nearby') iconName = 'radar';
-          else if (route.name === 'My Work') iconName = 'assignment';
-          else if (route.name === 'Messages') iconName = 'chat';
-          else if (route.name === 'Profile') iconName = 'person';
-          
-          return <MaterialIcons name={iconName} size={size} color={color} />;
-        },
-        tabBarActiveTintColor: colors.primary,
-        tabBarInactiveTintColor: colors.outline,
+        tabBarIcon: ({ color, focused }) => (
+          <MaterialCommunityIcons name={TAB_ICONS[route.name][focused ? 0 : 1]} size={22} color={color} />
+        ),
+        tabBarActiveTintColor: homeColors.blue,
+        tabBarInactiveTintColor: homeColors.textMuted,
         headerShown: false,
       })}
     >

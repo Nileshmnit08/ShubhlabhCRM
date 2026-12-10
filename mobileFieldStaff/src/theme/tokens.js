@@ -124,3 +124,25 @@ export const elevation = {
     elevation: 8,
   }
 };
+
+/** FA-HOME-CORPORATE-UI-03: corporate palette for the home screen and its two cards. */
+export const homeColors = {
+  navy: '#0A1B35',
+  navyDeep: '#07142B',
+  onNavy: '#FFFFFF',
+  onNavyMuted: '#C3CFE3',
+  page: '#F3F6FB',
+  card: '#FFFFFF',
+  border: '#DAE1EC',
+  text: '#0A1430',
+  textMuted: '#4C5A76',
+  blue: '#0A55E6',
+  blueSoft: '#E6EEFD',
+  green: '#0E7F27',
+  greenSoft: '#E4F5E8',
+  amber: '#A86B00',
+  amberSoft: '#FDF1D6',
+  red: '#C81E1E',
+  redSoft: '#FCE8E6',
+  teal: '#00767A',
+};

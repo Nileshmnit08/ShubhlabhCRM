@@ -1,8 +1,8 @@
-import React from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator } from 'react-native';
-import { MaterialIcons } from '@expo/vector-icons';
+import React, { useEffect } from 'react';
+import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator, Platform, ToastAndroid } from 'react-native';
+import { MaterialIcons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useNavigation } from '@react-navigation/native';
-import { colors, typography, rounded, elevation } from '../theme/tokens';
+import { colors, typography, rounded, elevation, homeColors } from '../theme/tokens';
 import { useAttendance } from '../hooks/useAttendance';
 import { formatIstTime, formatDuration } from '../utils/attendance';
 
@@ -50,15 +50,30 @@ export function AttendanceMessage({ message }) {
   );
 }
 
+// Line icons for the compact home card; the Attendance screen keeps ATTENDANCE_STATUS_META.
+const CARD_ICONS = {
+  NOT_CHECKED_IN: 'clock-outline',
+  WORKING: 'briefcase-outline',
+  CHECKED_OUT: 'check-circle-outline',
+  ON_LEAVE: 'beach',
+  SETUP_PENDING: 'cloud-off-outline',
+};
+
 /** Home / Command Center attendance card. Distinct from FieldSessionCard. */
 export function AttendanceCard() {
   const navigation = useNavigation();
   const { loading, processing, message, view, record, workedSeconds, today, sessions, currentSession, checkIn, checkOut } = useAttendance();
 
+  // On Android a success is confirmed by toast; pending and error messages stay in the card.
+  const toasted = Platform.OS === 'android' && message?.type === 'success';
+  useEffect(() => {
+    if (toasted) ToastAndroid.show(message.text, ToastAndroid.SHORT);
+  }, [message]);
+
   if (loading || !view) {
     return (
       <View style={[styles.card, elevation.level1, styles.center]}>
-        <ActivityIndicator size="small" color={colors.primary} />
+        <ActivityIndicator size="small" color={homeColors.blue} />
       </View>
     );
   }
@@ -71,75 +86,77 @@ export function AttendanceCard() {
   const checkOutTime = formatIstTime(record?.check_out_at);
   const duration = formatDuration(workedSeconds);
 
-  return (
-    <View style={[styles.card, elevation.level1]}>
-      <TouchableOpacity
-        style={styles.headerRow}
-        onPress={() => navigation.navigate('Attendance')}
-        accessibilityRole="button"
-        accessibilityLabel={`Attendance: ${meta.label}. Open attendance details`}
-      >
-        <View style={styles.titleRow}>
-          <MaterialIcons name="event-available" size={20} color={colors.onSurfaceVariant} />
-          <Text style={styles.title}>Attendance</Text>
-        </View>
-        <View style={[styles.badge, { backgroundColor: meta.bg }]}>
-          <MaterialIcons name={meta.icon} size={14} color={meta.color} />
-          <Text style={[styles.badgeText, { color: meta.color }]}>{meta.label}</Text>
-        </View>
-      </TouchableOpacity>
+  const headline = view.status === 'WORKING' ? `Checked in · ${checkInTime}`
+    : view.status === 'CHECKED_OUT' ? `Checked out · ${checkOutTime}` : meta.label;
+  const detail = view.status === 'WORKING' ? `Working ${duration || '0m'}${sessionsNote}`
+    : view.status === 'CHECKED_OUT' ? `${dayStartTime} – ${checkOutTime} · ${sessionsNote ? 'Worked' : 'Total'} ${duration || '—'}${sessionsNote}`
+      : view.status === 'ON_LEAVE' ? 'Approved leave today. No check-in required.'
+        : view.status === 'SETUP_PENDING' ? 'Attendance is not enabled on the server yet. Contact your administrator.'
+          : view.status === 'NOT_CHECKED_IN' && today?.pendingLeaveToday ? 'Leave request for today is pending approval.' : null;
+  const tone = view.status === 'WORKING' || view.status === 'CHECKED_OUT'
+    ? { color: homeColors.green, bg: homeColors.greenSoft }
+    : view.status === 'ON_LEAVE' ? { color: homeColors.amber, bg: homeColors.amberSoft }
+      : { color: homeColors.textMuted, bg: homeColors.blueSoft };
 
-      {view.status === 'WORKING' && (
-        <Text style={styles.detail}>Checked in {checkInTime} · Working {duration || '0m'}{sessionsNote}</Text>
-      )}
-      {view.status === 'CHECKED_OUT' && (
-        <Text style={styles.detail}>{dayStartTime} – {checkOutTime} · {sessionsNote ? 'Worked' : 'Total'} {duration || '—'}{sessionsNote}</Text>
-      )}
-      {view.status === 'ON_LEAVE' && (
-        <Text style={styles.detail}>Approved leave today. No check-in required.</Text>
-      )}
-      {view.status === 'SETUP_PENDING' && (
-        <Text style={styles.detail}>Attendance is not enabled on the server yet. Contact your administrator.</Text>
-      )}
-      {view.status === 'NOT_CHECKED_IN' && today?.pendingLeaveToday && (
-        <Text style={styles.detail}>Leave request for today is pending approval.</Text>
-      )}
+  return (
+    <View style={[styles.card, { borderTopWidth: 3, borderTopColor: tone.color }, elevation.level1]}>
+      <View style={styles.row}>
+        <TouchableOpacity
+          style={styles.summary}
+          onPress={() => navigation.navigate('Attendance')}
+          accessibilityRole="button"
+          accessibilityLabel={`Attendance: ${headline}. Open attendance details`}
+        >
+          <View style={[styles.iconBox, { backgroundColor: tone.bg }]}>
+            <MaterialCommunityIcons name={CARD_ICONS[view.status]} size={22} color={tone.color} />
+          </View>
+          <View style={styles.divider} />
+          <View style={styles.summaryText}>
+            <Text style={[styles.headline, { color: tone.color }]}>{headline}</Text>
+            {detail ? <Text style={styles.detail}>{detail}</Text> : null}
+          </View>
+        </TouchableOpacity>
+
+        {(view.canCheckIn || view.canCheckOut) && (
+          <TouchableOpacity
+            style={[styles.primaryBtn, view.isRecheckIn && styles.primaryBtnNarrow, processing && styles.btnDisabled]}
+            onPress={view.canCheckIn ? checkIn : checkOut}
+            disabled={processing}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: processing, busy: processing }}
+          >
+            {processing
+              ? <ActivityIndicator size="small" color={homeColors.onNavy} />
+              : <Text style={styles.primaryBtnText}>{view.canCheckIn ? (view.isRecheckIn ? 'CHECK IN AGAIN' : 'CHECK IN') : 'CHECK OUT'}</Text>}
+          </TouchableOpacity>
+        )}
+      </View>
 
       <AttendanceSyncNote label="Check-in" sync={today?.checkInSync} />
       <AttendanceSyncNote label="Check-out" sync={today?.checkOutSync} />
-      <AttendanceMessage message={message} />
-
-      {(view.canCheckIn || view.canCheckOut) && (
-        <TouchableOpacity
-          style={[styles.primaryBtn, processing && styles.btnDisabled]}
-          onPress={view.canCheckIn ? checkIn : checkOut}
-          disabled={processing}
-          accessibilityRole="button"
-          accessibilityState={{ disabled: processing, busy: processing }}
-        >
-          {processing
-            ? <ActivityIndicator size="small" color={colors.onPrimary} />
-            : <Text style={styles.primaryBtnText}>{view.canCheckIn ? (view.isRecheckIn ? 'CHECK IN AGAIN' : 'CHECK IN') : 'CHECK OUT'}</Text>}
-        </TouchableOpacity>
-      )}
+      <AttendanceMessage message={toasted ? null : message} />
     </View>
   );
 }
-
 const styles = StyleSheet.create({
-  card: { backgroundColor: colors.surface, borderRadius: rounded.lg, padding: 16, marginBottom: 16, borderWidth: 1, borderColor: colors.outlineVariant },
-  center: { alignItems: 'center', justifyContent: 'center', minHeight: 64 },
-  headerRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', minHeight: 32 },
-  titleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  title: { ...typography.labelLg, color: colors.onSurface, fontWeight: 'bold' },
-  badge: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 4, borderRadius: rounded.full },
-  badgeText: { ...typography.labelSm },
-  detail: { ...typography.bodyMd, color: colors.onSurfaceVariant, marginTop: 8 },
+  card: { backgroundColor: homeColors.card, borderRadius: rounded.md, padding: 12, marginBottom: 10, borderWidth: 1, borderColor: homeColors.border },
+  center: { alignItems: 'center', justifyContent: 'center', minHeight: 72 },
+  // The button drops under the status on narrow screens or with large text.
+  row: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+  // Grows far faster than the button, which therefore stays compact on the same line and fills it when wrapped.
+  summary: { flexDirection: 'row', alignItems: 'center', gap: 8, flexGrow: 100, flexShrink: 1, flexBasis: 188, minHeight: 48 },
+  summaryText: { flex: 1 },
+  divider: { width: 1, alignSelf: 'stretch', marginVertical: 4, backgroundColor: homeColors.border },
+  iconBox: { width: 36, height: 36, borderRadius: rounded.md, alignItems: 'center', justifyContent: 'center' },
+  headline: { ...typography.bodyMd, fontSize: 13, fontWeight: 'bold' },
+  detail: { ...typography.bodySm, color: homeColors.textMuted, marginTop: 2 },
   syncRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 6 },
   syncText: { ...typography.bodySm, flex: 1 },
   messageBox: { flexDirection: 'row', alignItems: 'flex-start', gap: 8, padding: 10, borderRadius: rounded.default, marginTop: 10 },
   messageText: { ...typography.bodySm, flex: 1 },
-  primaryBtn: { marginTop: 12, paddingVertical: 14, alignItems: 'center', backgroundColor: colors.primary, borderRadius: rounded.md, minHeight: 48, justifyContent: 'center' },
+  primaryBtn: { paddingHorizontal: 12, paddingVertical: 12, alignItems: 'center', justifyContent: 'center', flexGrow: 1, minHeight: 48, minWidth: 104, maxWidth: '100%', backgroundColor: homeColors.blue, borderRadius: rounded.md },
+  // "CHECK IN AGAIN" takes two lines, so the check-out time beside it stays on one.
+  primaryBtnNarrow: { minWidth: 86, flexBasis: 86, paddingHorizontal: 4 },
   btnDisabled: { opacity: 0.6 },
-  primaryBtnText: { ...typography.labelLg, color: colors.onPrimary, fontWeight: 'bold' },
+  primaryBtnText: { ...typography.labelMd, color: homeColors.onNavy, fontWeight: 'bold', textAlign: 'center' },
 });
