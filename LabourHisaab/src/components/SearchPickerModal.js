@@ -7,7 +7,7 @@ import { X } from 'lucide-react-native';
 import theme from '../constants/theme';
 import { searchMasters } from '../utils/composition';
 
-export default function SearchPickerModal({ visible, title, rows, onPick, onClose, emptyText }) {
+export default function SearchPickerModal({ visible, title, rows, onPick, onClose, emptyText, addLabel, onAdd }) {
   const [query, setQuery] = useState('');
   const insets = useSafeAreaInsets();
   const close = () => { setQuery(''); onClose(); };
@@ -37,11 +37,17 @@ export default function SearchPickerModal({ visible, title, rows, onPick, onClos
           renderItem={({ item }) => (
             <TouchableOpacity style={styles.row} onPress={() => { setQuery(''); onPick(item); }}>
               <Text style={styles.name}>{item.name}</Text>
-              <Text style={styles.sub}>{[item.name_hi, item.code, item.city].filter(Boolean).join(' · ')}</Text>
+              <Text style={styles.sub}>{[item.name_hi, item.code, item.city, item.note].filter(Boolean).join(' · ')}</Text>
             </TouchableOpacity>
           )}
           ListEmptyComponent={<Text style={styles.empty}>{rows.length ? 'कुछ नहीं मिला (No match).' : emptyText}</Text>}
+          style={{ flex: 1 }}
         />
+        {onAdd ? (
+          <TouchableOpacity style={styles.add} onPress={() => { const typed = query.trim(); setQuery(''); onAdd(typed); }}>
+            <Text style={styles.addText}>{addLabel}</Text>
+          </TouchableOpacity>
+        ) : null}
       </View>
     </Modal>
   );
@@ -61,4 +67,6 @@ const styles = StyleSheet.create({
   name: { fontSize: 16, fontWeight: '700', color: theme.colors.textPrimary },
   sub: { fontSize: 12, color: theme.colors.textSecondary, marginTop: 2 },
   empty: { padding: theme.spacing.xl, textAlign: 'center', color: theme.colors.textSecondary },
+  add: { margin: theme.spacing.lg, borderWidth: 2, borderColor: theme.colors.primary, borderRadius: theme.borderRadius.md, paddingVertical: 14, alignItems: 'center', backgroundColor: theme.colors.surface },
+  addText: { fontSize: 15, fontWeight: '800', color: theme.colors.primaryDark },
 });

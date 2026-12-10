@@ -8,6 +8,7 @@ import theme from '../constants/theme';
 import { syncState } from '../services/CompositionSync';
 
 const STATES = {
+  locked: ['पहले ही जमा हो चुका (Already submitted)', theme.colors.dangerDark, theme.colors.dangerLight],
   'draft-local': ['ड्राफ्ट · फ़ोन पर (Draft, not synced)', theme.colors.warning, theme.colors.warningLight],
   draft: ['ड्राफ्ट · सिंक हो गया (Draft synced)', theme.colors.textSecondary, theme.colors.surfaceVariant],
   'submit-pending': ['जमा बाकी (Submit pending sync)', theme.colors.warning, theme.colors.warningLight],

@@ -1,6 +1,6 @@
 // Composition Material Opening — party and batch, then ingredients one by one.
-// A draft is saved on the phone after every change. A correction of a submitted record is held
-// on screen and saved as one change with its reason.
+// A draft is saved on the phone after every change. Once submitted it cannot be opened again,
+// except by a CRM admin (route.params.adminRecord), who corrects it online with a reason.
 
 import React, { useState } from 'react';
 import { View, Text, TextInput, ScrollView, TouchableOpacity, Modal, Alert, StyleSheet, KeyboardAvoidingView, Platform } from 'react-native';
@@ -9,34 +9,49 @@ import { CheckCircle2, Clock, Pencil, Trash2 } from 'lucide-react-native';
 import theme from '../constants/theme';
 import { useComposition } from '../context/CompositionContext';
 import { makeUuid } from '../services/CloudSync';
-import { headerError, ingredientError, ingredientKg, openingTotals, submitError, formatKg, parseQuantity } from '../utils/composition';
-import { todayYmd, formatHindiDate, formatHindiMonth, monthOf, shiftMonth, monthGrid, HINDI_WEEKDAYS_SHORT } from '../utils/dates';
+import { headerError, ingredientError, ingredientKg, openingTotals, submitError, formatKg, parseQuantity, pickMeshType } from '../utils/composition';
+import { todayYmd, formatHindiDate } from '../utils/dates';
+import { canOpen } from '../services/CompositionSync';
+import DatePickerModal from '../components/DatePickerModal';
 import { formatIstDateTime } from '../utils/dailyRegister';
 import SearchPickerModal from '../components/SearchPickerModal';
+import NewMaterialModal from '../components/NewMaterialModal';
+import NewBrandModal from '../components/NewBrandModal';
 import { BigButton, ScreenHeader, StatusChip } from '../components/compositionUi';
 
+const ADD_MATERIAL_LABEL = '+ नया कच्चा माल जोड़ें (Add New Raw Material)';
+const ADD_BRAND_LABEL = '+ नया ब्रांड जोड़ें (Add New Brand)';
 const EMPTY_MASTER_TEXT = 'सूची खाली है — इंटरनेट चालू करके सिंक करें (List not downloaded yet. Connect and sync).';
 
 export default function CompositionEditorScreen({ navigation, route }) {
-  const { records, masters, user, save, edit, create, discard, sync, resolveConflict } = useComposition();
+  const { records, masters, materialRows, newMaterials, user, edit, create, discard, sync, resolveConflict, addMaterial, isAdmin, adminSave, addBrand, brandRows, meshTypes } = useComposition();
   const insets = useSafeAreaInsets();
   const [id, setId] = useState(route.params?.id || null);
-  const record = records.find((r) => r.id === id) || null;
+  const [adminRecord, setAdminRecord] = useState(route.params?.adminRecord || null); // in memory only
+  const record = adminRecord || records.find((r) => r.id === id) || null;
 
-  const [form, setForm] = useState({ customerId: null, customerName: '', productionDate: todayYmd(), batchRef: '', remarks: '' });
+  const [form, setForm] = useState({
+    customerId: null, customerName: '', productionDate: todayYmd(), batchRef: '', remarks: '',
+    brandId: null, brandName: '', meshType: null, meshTypeName: '', molassesGrade: null,
+  });
   const [correction, setCorrection] = useState(null); // edited copy of a submitted record
   const [draftLine, setDraftLine] = useState(null);
-  const [picker, setPicker] = useState(null); // 'customer' | 'material'
-  const [month, setMonth] = useState(null);
+  const [picker, setPicker] = useState(null); // 'customer' | 'brand' | 'newBrand' | 'mesh' | 'material' | 'newMaterial'
+  const [newName, setNewName] = useState('');
+  const [dateOpen, setDateOpen] = useState(false);
   const [reasonFor, setReasonFor] = useState(null); // 'correction' | 'mine'
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
 
   const view = correction || record;
-  const submitted = record?.status === 'Submitted' && record?.serverStatus === 'Submitted';
-  const editable = Boolean(view) && !record?.conflict && (!submitted || Boolean(correction));
+  // Data entry only: a submitted (or vanished) record is not shown.
+  const hidden = adminRecord ? !isAdmin : Boolean(id) && (!record || !canOpen(record));
+  const editable = Boolean(view) && !record?.conflict && (!adminRecord || Boolean(correction));
   const header = view || form;
   const totals = openingTotals(view?.ingredients);
+  const meshType = meshTypes.find((t) => t.code === header.meshType);
+  const headerLocked = Boolean(view) && !editable;
+  const selectBrand = (b) => { change({ brandId: b.id, brandName: b.name }); setPicker(null); };
 
   const run = async (fn) => {
     if (busy) return;
@@ -79,23 +94,47 @@ export default function CompositionEditorScreen({ navigation, route }) {
     return null;
   };
 
+  const selectMaterial = (m) => {
+    setDraftLine((l) => ({
+      ...l, rawMaterialId: m.id, rawMaterialName: m.name,
+      bagWeightKg: l.bagWeightKg || (m.default_bag_weight_kg ? String(Number(m.default_bag_weight_kg)) : ''),
+    }));
+    setPicker(null);
+  };
+
+  const addNewMaterial = (name) => { setNewName(name); setPicker('newMaterial'); };
+
   const removeLine = (line) => Alert.alert('हटाएं? (Remove)', line.rawMaterialName, [
     { text: 'नहीं', style: 'cancel' },
     { text: 'हटाएं', style: 'destructive', onPress: () => change({ ingredients: view.ingredients.filter((i) => i.id !== line.id) }) },
   ]);
 
   const submit = () => {
-    const error = submitError(record);
+    const error = submitError(record, { meshTypes });
     if (error) return Alert.alert('जमा नहीं हो सकता', error);
     return Alert.alert(
       'जमा करें? (Submit Opening)',
-      `${totals.count} माल · ${totals.bags} बोरी · ${formatKg(totals.kg)} kg\nजमा के बाद बदलाव के लिए कारण देना होगा।`,
+      'जमा करने के बाद यह रिकॉर्ड दोबारा नहीं खुलेगा।\nYou cannot open it again after submitting.',
       [
         { text: 'रुकें', style: 'cancel' },
-        { text: 'जमा करें', onPress: () => run(async () => { await edit(record.id, { status: 'Submitted' }); sync(); }) },
+        { text: 'जमा करें', onPress: confirmSubmit },
       ],
     );
   };
+
+  // "Submitted" is only said once the server has it; a refusal stays on screen to be fixed.
+  const confirmSubmit = () => run(async () => {
+    const openingId = record.id;
+    await edit(openingId, { status: 'Submitted' });
+    const out = await sync();
+    if (out?.submittedIds.includes(openingId)) {
+      navigation.goBack();
+      Alert.alert('जमा हो गया', 'Composition opening successfully submitted.');
+    } else if (!out || out.offline) {
+      navigation.goBack();
+      Alert.alert('फ़ोन पर सुरक्षित (Saved)', 'इंटरनेट आने पर जमा होगा।\nIt will be submitted when the phone is online.');
+    }
+  });
 
   const saveDraft = () => run(async () => {
     await edit(record.id, {});
@@ -104,8 +143,8 @@ export default function CompositionEditorScreen({ navigation, route }) {
   });
 
   const askReason = (kind) => {
-    if (kind === 'correction') {
-      const error = submitError(correction);
+    if (kind === 'correction' && correction.status === 'Submitted') {
+      const error = submitError(correction, { meshTypes, classify: Boolean(adminRecord?.brandId) });
       if (error) return Alert.alert('जांचें', error);
     }
     setReason('');
@@ -119,9 +158,8 @@ export default function CompositionEditorScreen({ navigation, route }) {
     setReasonFor(null);
     return run(async () => {
       if (kind === 'mine') { await resolveConflict(record.id, 'mine', text); return; }
-      await save({ ...correction, reason: text });
+      setAdminRecord(await adminSave(correction, text));
       setCorrection(null);
-      sync();
     });
   };
 
@@ -129,6 +167,18 @@ export default function CompositionEditorScreen({ navigation, route }) {
     { text: 'नहीं', style: 'cancel' },
     { text: 'रद्द करें', style: 'destructive', onPress: () => run(async () => { await discard(record); navigation.goBack(); }) },
   ]);
+
+  if (hidden) {
+    return (
+      <View style={styles.page}>
+        <ScreenHeader title="Composition Material Opening" onBack={() => navigation.goBack()} />
+        <View style={{ padding: theme.spacing.xl, gap: theme.spacing.md }}>
+          <Text style={styles.material}>{busy ? 'जमा हो रहा है… (Submitting)' : 'यह रिकॉर्ड अब उपलब्ध नहीं है (This opening is not available).'}</Text>
+          <BigButton label="वापस (Back)" onPress={() => navigation.goBack()} />
+        </View>
+      </View>
+    );
+  }
 
   return (
     <KeyboardAvoidingView style={styles.page} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
@@ -141,6 +191,7 @@ export default function CompositionEditorScreen({ navigation, route }) {
       <ScrollView contentContainerStyle={{ padding: theme.spacing.lg, paddingBottom: 40 + insets.bottom }} keyboardShouldPersistTaps="handled">
         {record ? <View style={styles.rowBetween}><StatusChip record={record} /></View> : null}
         {record?.syncError && record.syncError !== 'offline' ? <Text style={styles.error}>{record.syncError}</Text> : null}
+        {adminRecord?.submittedAt ? <Text style={styles.meta}>जमा समय (Submitted at): {formatIstDateTime(adminRecord.submittedAt)}</Text> : null}
 
         {record?.conflict ? (
           <View style={styles.card}>
@@ -156,8 +207,34 @@ export default function CompositionEditorScreen({ navigation, route }) {
             <Text style={header.customerName ? styles.value : styles.placeholder}>{header.customerName || 'पार्टी चुनें (Select party)'}</Text>
           </TouchableOpacity>
 
+          <Text style={styles.label}>ब्रांड (Brand Name)</Text>
+          <TouchableOpacity style={styles.input} disabled={headerLocked} onPress={() => setPicker('brand')}>
+            <Text style={header.brandName ? styles.value : styles.placeholder}>{header.brandName || 'ब्रांड चुनें (Select brand)'}</Text>
+          </TouchableOpacity>
+          <MaterialSyncNote what="नया ब्रांड" material={header.brandId ? newMaterials.find((m) => m.tempId === header.brandId || m.serverId === header.brandId) : null} />
+
+          <Text style={styles.label}>मेश / प्रोडक्ट टाइप (Mesh / Product Type)</Text>
+          <TouchableOpacity style={styles.input} disabled={headerLocked} onPress={() => setPicker('mesh')}>
+            <Text style={header.meshType ? styles.value : styles.placeholder}>{header.meshTypeName || meshType?.name || 'टाइप चुनें (Select type)'}</Text>
+          </TouchableOpacity>
+
+          {meshType?.has_grade ? (
+            <>
+              <Text style={styles.label}>शीरा ग्रेड (Molasses Grade)</Text>
+              <View style={styles.pair}>
+                {meshType.grades.map((g) => (
+                  <TouchableOpacity key={g.code} disabled={headerLocked} style={[styles.toggle, header.molassesGrade === g.code && styles.toggleOpened]}
+                    onPress={() => change({ molassesGrade: g.code })}>
+                    <Text style={styles.value}>{g.name}</Text>
+                    <Text style={styles.meta}>{g.name_hi}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            </>
+          ) : null}
+
           <Text style={styles.label}>प्रोडक्शन तारीख (Production date)</Text>
-          <TouchableOpacity style={styles.input} disabled={Boolean(view) && !editable} onPress={() => setMonth(monthOf(header.productionDate))}>
+          <TouchableOpacity style={styles.input} disabled={Boolean(view) && !editable} onPress={() => setDateOpen(true)}>
             <Text style={styles.value}>{formatHindiDate(header.productionDate)}</Text>
           </TouchableOpacity>
 
@@ -191,6 +268,7 @@ export default function CompositionEditorScreen({ navigation, route }) {
                   </View>
                 </View>
                 <Text style={styles.quantity}>{formatKg(line.bagWeightKg)} kg × {line.bags} बोरी = {formatKg(ingredientKg(line))} kg</Text>
+                <MaterialSyncNote material={newMaterials.find((m) => m.tempId === line.rawMaterialId || m.serverId === line.rawMaterialId)} />
                 <Text style={styles.meta}>
                   {[line.openedAt ? formatIstDateTime(line.openedAt) : null, line.enteredByName, line.remarks].filter(Boolean).join(' · ')}
                 </Text>
@@ -224,8 +302,8 @@ export default function CompositionEditorScreen({ navigation, route }) {
                 <BigButton tone="green" label="सुधार सहेजें (Save Correction)" onPress={() => askReason('correction')} disabled={busy} />
                 <BigButton tone="plain" label="रद्द करें (Cancel)" onPress={() => setCorrection(null)} style={{ marginTop: theme.spacing.sm }} />
               </>
-            ) : submitted ? (
-              !record.conflict && <BigButton tone="plain" label="गलती सुधारें (Correct entry)" onPress={() => setCorrection({ ...record })} />
+            ) : adminRecord ? (
+              <BigButton tone="plain" label="गलती सुधारें (Correct entry)" onPress={() => setCorrection({ ...adminRecord })} />
             ) : !record.conflict ? (
               <>
                 <BigButton tone="green" label="जमा करें (Submit Opening)" onPress={submit} disabled={busy} />
@@ -241,6 +319,7 @@ export default function CompositionEditorScreen({ navigation, route }) {
         line={picker ? null : draftLine}
         onChange={(patch) => setDraftLine((l) => ({ ...l, ...patch }))}
         onPickMaterial={() => setPicker('material')}
+        onAddMaterial={() => addNewMaterial('')}
         onSave={saveLine}
         onClose={() => setDraftLine(null)}
         bottom={insets.bottom}
@@ -252,36 +331,36 @@ export default function CompositionEditorScreen({ navigation, route }) {
         onPick={(c) => { change({ customerId: c.id, customerName: c.name }); setPicker(null); }}
       />
       <SearchPickerModal
-        visible={picker === 'material'} title="कच्चा माल चुनें (Raw Material)" rows={masters.raw_materials} emptyText={EMPTY_MASTER_TEXT}
+        visible={picker === 'material'} title="कच्चा माल चुनें (Raw Material)" rows={materialRows} emptyText={EMPTY_MASTER_TEXT}
         onClose={() => { setPicker(null); if (draftLine && !draftLine.rawMaterialId) setDraftLine(null); }}
-        onPick={(m) => { setDraftLine((l) => ({ ...l, rawMaterialId: m.id, rawMaterialName: m.name })); setPicker(null); }}
+        onPick={selectMaterial}
+        addLabel={ADD_MATERIAL_LABEL} onAdd={addNewMaterial}
       />
+      <SearchPickerModal
+        visible={picker === 'brand'} title="ब्रांड चुनें (Select Brand)" rows={brandRows} emptyText="अभी कोई ब्रांड नहीं है (No brands yet)."
+        onClose={() => setPicker(null)} onPick={selectBrand}
+        addLabel={ADD_BRAND_LABEL} onAdd={(name) => { setNewName(name); setPicker('newBrand'); }}
+      />
+      {picker === 'newBrand' ? (
+        <NewBrandModal initialName={newName} rows={brandRows} bottom={insets.bottom}
+          onCreate={addBrand} onSelect={selectBrand} onClose={() => setPicker(null)} />
+      ) : null}
+      <SearchPickerModal
+        visible={picker === 'mesh'} title="मेश / प्रोडक्ट टाइप (Mesh / Product Type)" emptyText=""
+        rows={meshTypes.map((t) => ({ ...t, id: t.code }))}
+        onClose={() => setPicker(null)} onPick={(t) => { change(pickMeshType(header, t)); setPicker(null); }}
+      />
+      {picker === 'newMaterial' ? (
+        <NewMaterialModal
+          initialName={newName} rows={materialRows} categories={masters.categories || []} bottom={insets.bottom}
+          onCreate={addMaterial} onSelect={selectMaterial} onClose={() => setPicker(null)}
+        />
+      ) : null}
 
-      <Modal visible={Boolean(month)} transparent animationType="fade" onRequestClose={() => setMonth(null)}>
-        <View style={styles.overlay}>
-          <View style={styles.sheet}>
-            <View style={styles.rowBetween}>
-              <TouchableOpacity style={styles.monthButton} onPress={() => setMonth(shiftMonth(month, -1))}><Text style={styles.monthArrow}>‹</Text></TouchableOpacity>
-              <Text style={styles.material}>{month ? formatHindiMonth(month.year, month.month) : ''}</Text>
-              <TouchableOpacity style={styles.monthButton} onPress={() => setMonth(shiftMonth(month, 1))}><Text style={styles.monthArrow}>›</Text></TouchableOpacity>
-            </View>
-            <View style={styles.week}>
-              {HINDI_WEEKDAYS_SHORT.map((d) => <Text key={d} style={styles.weekday}>{d}</Text>)}
-            </View>
-            <View style={styles.days}>
-              {(month ? monthGrid(month.year, month.month).flat() : []).map((ymd, i) => (
-                <TouchableOpacity key={ymd || `blank-${i}`} style={styles.day} disabled={!ymd || ymd > todayYmd()}
-                  onPress={() => { change({ productionDate: ymd }); setMonth(null); }}>
-                  <Text style={[styles.dayText, ymd === header.productionDate && styles.daySelected, ymd > todayYmd() && { opacity: 0.3 }]}>
-                    {ymd ? Number(ymd.slice(8)) : ''}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </View>
-            <BigButton tone="plain" label="बंद करें (Close)" onPress={() => setMonth(null)} />
-          </View>
-        </View>
-      </Modal>
+      {dateOpen ? (
+        <DatePickerModal value={header.productionDate} onClose={() => setDateOpen(false)}
+          onPick={(productionDate) => { change({ productionDate }); setDateOpen(false); }} />
+      ) : null}
 
       <Modal visible={Boolean(reasonFor)} transparent animationType="fade" onRequestClose={() => setReasonFor(null)}>
         <View style={styles.overlay}>
@@ -311,7 +390,20 @@ function HeaderText({ value, onCommit, editable, maxLength }) {
   );
 }
 
-function IngredientModal({ line, onChange, onPickMaterial, onSave, onClose, bottom }) {
+const MATERIAL_SYNC = {
+  pending: ['Pending Sync', theme.colors.warning],
+  synced: ['Synced', theme.colors.success],
+  failed: ['Failed', theme.colors.danger],
+};
+
+function MaterialSyncNote({ material, what = 'नया माल' }) {
+  if (!material) return null;
+  const [state, color] = MATERIAL_SYNC[material.status];
+  const label = `${what} · ${state}`;
+  return <Text style={[styles.meta, { color, fontWeight: '700' }]}>{label}{material.error ? ` — ${material.error}` : ''}</Text>;
+}
+
+function IngredientModal({ line, onChange, onPickMaterial, onAddMaterial, onSave, onClose, bottom }) {
   return (
     <Modal visible={Boolean(line)} transparent animationType="slide" onRequestClose={onClose}>
       <View style={styles.overlay}>
@@ -320,6 +412,9 @@ function IngredientModal({ line, onChange, onPickMaterial, onSave, onClose, bott
             <Text style={styles.label}>कच्चा माल (Raw Material)</Text>
             <TouchableOpacity style={styles.input} onPress={onPickMaterial}>
               <Text style={line.rawMaterialName ? styles.value : styles.placeholder}>{line.rawMaterialName || 'माल चुनें (Select)'}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.action} onPress={onAddMaterial}>
+              <Text style={styles.actionText}>{ADD_MATERIAL_LABEL}</Text>
             </TouchableOpacity>
             <View style={styles.pair}>
               <View style={{ flex: 1 }}>
@@ -398,12 +493,4 @@ const styles = StyleSheet.create({
   toggle: { flex: 1, borderWidth: 2, borderColor: theme.colors.surfaceBorder, borderRadius: theme.borderRadius.md, paddingVertical: 12, alignItems: 'center' },
   toggleOpened: { borderColor: theme.colors.success, backgroundColor: theme.colors.successLight },
   togglePending: { borderColor: theme.colors.warning, backgroundColor: theme.colors.warningLight },
-  monthButton: { paddingHorizontal: 16, paddingVertical: 4 },
-  monthArrow: { fontSize: 28, color: theme.colors.primary },
-  week: { flexDirection: 'row' },
-  weekday: { width: `${100 / 7}%`, textAlign: 'center', fontSize: 11, color: theme.colors.textSecondary },
-  days: { flexDirection: 'row', flexWrap: 'wrap' },
-  day: { width: `${100 / 7}%`, alignItems: 'center', paddingVertical: 8 },
-  dayText: { fontSize: 15, color: theme.colors.textPrimary, minWidth: 30, textAlign: 'center' },
-  daySelected: { backgroundColor: theme.colors.primary, color: '#FFF', borderRadius: 6, overflow: 'hidden' },
 });

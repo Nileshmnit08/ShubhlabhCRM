@@ -1,20 +1,26 @@
-// Composition Material Opening — the supervisor's records.
+// Composition Material Opening — data entry: a new opening and the user's own unfinished drafts.
+// No quantities here, and nothing that has been submitted can be opened.
 
 import React, { useEffect } from 'react';
-import { View, Text, FlatList, TouchableOpacity, StyleSheet } from 'react-native';
+import { View, Text, FlatList, TouchableOpacity, Alert, StyleSheet } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import theme from '../constants/theme';
 import { useComposition } from '../context/CompositionContext';
 import { isCloudConfigured } from '../services/supabase';
-import { openingTotals, formatKg } from '../utils/composition';
+import { canOpen, syncState } from '../services/CompositionSync';
 import { formatHindiDate } from '../utils/dates';
 import { BigButton, ScreenHeader, StatusChip } from '../components/compositionUi';
 
 export default function CompositionListScreen({ navigation }) {
-  const { user, records, status, sync } = useComposition();
+  const { user, records, status, sync, isAdmin, dismiss } = useComposition();
   const insets = useSafeAreaInsets();
 
   useEffect(() => { sync(); }, []);
+
+  const confirmDismiss = (record) => Alert.alert('सूची से हटाएं? (Remove)', `${record.customerName} · बैच ${record.batchRef}\nफ़ोन के बिना भेजे बदलाव मिट जाएंगे।`, [
+    { text: 'नहीं', style: 'cancel' },
+    { text: 'हटाएं', style: 'destructive', onPress: () => dismiss(record) },
+  ]);
 
   return (
     <View style={styles.page}>
@@ -41,25 +47,26 @@ export default function CompositionListScreen({ navigation }) {
           </View>
 
           <FlatList
-            data={records}
+            data={records.filter((r) => syncState(r) !== 'submitted')}
             keyExtractor={(r) => r.id}
-            contentContainerStyle={{ padding: theme.spacing.lg, paddingBottom: 100 + insets.bottom }}
-            renderItem={({ item }) => {
-              const totals = openingTotals(item.ingredients);
-              return (
-                <TouchableOpacity style={styles.card} onPress={() => navigation.navigate('CompositionEditor', { id: item.id })}>
-                  <Text style={styles.customer}>{item.customerName}</Text>
-                  <Text style={styles.meta}>{formatHindiDate(item.productionDate)} · बैच {item.batchRef}</Text>
-                  <Text style={styles.meta}>{totals.count} माल · {totals.bags} बोरी · {formatKg(totals.kg)} kg</Text>
-                  <View style={{ marginTop: 6 }}><StatusChip record={item} /></View>
-                </TouchableOpacity>
-              );
-            }}
-            ListEmptyComponent={<Text style={styles.note}>अभी कोई रिकॉर्ड नहीं है।{'\n'}No composition openings yet.</Text>}
+            contentContainerStyle={{ padding: theme.spacing.lg, paddingBottom: (isAdmin ? 170 : 100) + insets.bottom }}
+            renderItem={({ item }) => (
+              <TouchableOpacity style={styles.card} disabled={!canOpen(item) && !item.locked}
+                onPress={() => (item.locked ? confirmDismiss(item) : navigation.navigate('CompositionEditor', { id: item.id }))}>
+                <Text style={styles.customer}>{item.customerName}</Text>
+                <Text style={styles.meta}>{formatHindiDate(item.productionDate)} · बैच {item.batchRef}</Text>
+                <View style={{ marginTop: 6 }}><StatusChip record={item} /></View>
+                {item.locked ? <Text style={styles.meta}>आपके बाद के बदलाव लागू नहीं हुए — Admin से बात करें।</Text> : null}
+              </TouchableOpacity>
+            )}
+            ListEmptyComponent={<Text style={styles.note}>कोई अधूरा ड्राफ्ट नहीं है।{'\n'}No unfinished drafts.</Text>}
           />
 
           <View style={[styles.footer, { paddingBottom: theme.spacing.md + insets.bottom }]}>
             <BigButton label="+ नया रिकॉर्ड (New Opening)" onPress={() => navigation.navigate('CompositionEditor', {})} />
+            {isAdmin ? (
+              <BigButton tone="plain" label="सभी रिकॉर्ड (All Records — Admin)" onPress={() => navigation.navigate('CompositionAdmin')} />
+            ) : null}
           </View>
         </>
       )}
@@ -78,5 +85,5 @@ const styles = StyleSheet.create({
   card: { backgroundColor: theme.colors.surface, borderRadius: theme.borderRadius.lg, borderWidth: 1, borderColor: theme.colors.surfaceBorder, padding: theme.spacing.lg, marginBottom: theme.spacing.md },
   customer: { fontSize: 16, fontWeight: '800', color: theme.colors.textPrimary },
   meta: { fontSize: 13, color: theme.colors.textSecondary, marginTop: 3 },
-  footer: { position: 'absolute', left: 0, right: 0, bottom: 0, padding: theme.spacing.md, backgroundColor: theme.colors.surface, borderTopWidth: 1, borderTopColor: theme.colors.surfaceBorder },
+  footer: { position: 'absolute', left: 0, right: 0, bottom: 0, padding: theme.spacing.md, gap: theme.spacing.sm, backgroundColor: theme.colors.surface, borderTopWidth: 1, borderTopColor: theme.colors.surfaceBorder },
 });

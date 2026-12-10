@@ -9,7 +9,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createRecord, createCompositionRepo, createCompositionAdapter, syncCompositions, syncState, keepMine, useServer, fromServer } from '../../LabourHisaab/src/services/CompositionSync.js';
+import { createRecord, createCompositionRepo, createCompositionAdapter, syncCompositions, syncState, keepMine, useServer, fromServer, toPayload } from '../../LabourHisaab/src/services/CompositionSync.js';
 import { makeUuid } from '../../LabourHisaab/src/services/CloudSync.js';
 import { computeCosting, suggestRate, buildRatePayload } from '../../app/src/lib/compositionCosting.js';
 
@@ -108,7 +108,7 @@ test('draft syncs, retry creates no duplicate, offline stays queued', async () =
   assert.equal(syncState(synced), 'draft');
   assert.equal(synced.revision, 1);
 
-  await p.adapter.save({ ...(await import('../../LabourHisaab/src/services/CompositionSync.js')).toPayload(synced) }, 0, null);
+  await p.adapter.save(toPayload(synced), 0, null);
   const rows = await query(ADMIN, 'SELECT revision, ingredient_count, total_bags, total_quantity_kg::float AS kg FROM composition_openings');
   assert.deepEqual(rows, [{ revision: 1, ingredient_count: 2, total_bags: 7, kg: 450 }], 're-sending is a no-op');
 });
@@ -129,7 +129,7 @@ test('submit: A1 250 + B1 200 + C1 100 = 550 kg, 11 bags', async () => {
   await p.repo.edit(record.id, { status: 'Submitted' });
   assert.equal(syncState(await p.get(record.id)), 'submit-pending');
   assert.equal((await p.sync()).uploaded, 1);
-  assert.equal(syncState(await p.get(record.id)), 'submitted');
+  assert.equal(await p.get(record.id), undefined, 'a submitted record leaves the phone');
   [opening] = await query(ADMIN, 'SELECT *, total_quantity_kg::float AS kg FROM composition_openings');
   assert.deepEqual([opening.status, opening.ingredient_count, opening.total_bags, opening.kg], ['Submitted', 3, 11, 550]);
   const lines = await query(ADMIN, 'SELECT raw_material_id, raw_material_name, total_kg::float AS kg, entered_by_name FROM composition_opening_ingredients ORDER BY line_no');
@@ -208,15 +208,12 @@ test('rate suggestion: latest quote on or before production date, converted to p
   assert.equal(payload.rate_source, 'Manual', 'an edited suggestion is recorded as manual');
 });
 
-test('correction: needs a reason, is audited, flags stale costing and phone conflicts', async () => {
+test('correction: needs a reason, is audited, flags stale costing', async () => {
   const stale = opening.revision;
-  const record = await p.get(opening.id);
-  const heavier = record.ingredients.map((i) => (i.rawMaterialId === C1 ? { ...i, bags: 5 } : i));
-  await p.repo.save({ ...record, ingredients: heavier });
-  assert.equal((await p.sync()).failed, 1, 'no reason → refused');
-  assert.equal(syncState(await p.get(opening.id)), 'failed');
-  await p.repo.save({ ...(await p.get(opening.id)), reason: 'Counted wrong' });
-  assert.equal((await p.sync()).uploaded, 1);
+  const record = fromServer((await p.adapter.listMine()).find((r) => r.id === opening.id));
+  const heavier = { ...record, ingredients: record.ingredients.map((i) => (i.rawMaterialId === C1 ? { ...i, bags: 5 } : i)) };
+  await assert.rejects(p.adapter.save(toPayload(heavier), record.revision, null), /reason/);
+  await p.adapter.save(toPayload(heavier), record.revision, 'Counted wrong');
 
   const [audit] = await query(ADMIN, `SELECT * FROM composition_opening_audit WHERE action = 'Corrected'`);
   assert.equal(audit.reason, 'Counted wrong');
@@ -224,21 +221,25 @@ test('correction: needs a reason, is audited, flags stale costing and phone conf
   const ingredients = await lines();
   await assert.rejects(saveCosting(ADMIN, buildRatePayload(ingredients, Object.fromEntries(ingredients.map((l) => [l.id, { value: '1' }]))), {}, makeUuid(), stale), /corrected while/);
   assert.equal(Number((await query(ADMIN, 'SELECT quantity_kg FROM composition_costing_ingredients WHERE costing_id = $1 AND raw_material_id = $2', [costingId, C1]))[0].quantity_kg), 100, 'saved costing keeps its quantities');
+});
 
-  // The admin changes the record while the phone holds an older correction.
-  const local = await p.get(opening.id);
-  const adminPhone = phone(ADMIN);
-  const server = (await p.adapter.listMine())[0];
-  await adminPhone.repo.save({ ...fromServer(server), remarks: 'checked by manager', reason: 'note' });
-  await syncCompositions({ adapter: adminPhone.adapter, repo: adminPhone.repo, userId: SUP });
-  await p.repo.save({ ...local, remarks: 'phone note', reason: 'note 2' });
+test('a draft changed elsewhere is a conflict until the supervisor chooses a copy', async () => {
+  const record = newRecord(SUP, 'B-003');
+  record.ingredients = [line(A1, 10, 2)];
+  await p.repo.save(record);
+  await p.sync();
+  const server = fromServer((await p.adapter.listMine()).find((r) => r.id === record.id));
+  await createCompositionAdapter(rpcClient(ADMIN)).save(toPayload({ ...server, remarks: 'checked by manager' }), server.revision, 'note');
+  await p.repo.edit(record.id, { remarks: 'phone note' });
   assert.equal((await p.sync()).conflicts, 1);
-  assert.equal(syncState(await p.get(opening.id)), 'conflict');
-  await keepMine({ adapter: p.adapter, repo: p.repo, id: opening.id, reason: 'phone is right' });
+  assert.equal(syncState(await p.get(record.id)), 'conflict');
+  await keepMine({ adapter: p.adapter, repo: p.repo, id: record.id });
   assert.equal((await p.sync()).uploaded, 1);
-  assert.equal((await p.get(opening.id)).remarks, 'phone note');
-  await useServer({ adapter: p.adapter, repo: p.repo, id: opening.id });
-  assert.equal((await p.get(opening.id)).dirty, false);
+  assert.equal((await p.get(record.id)).remarks, 'phone note');
+  await useServer({ adapter: p.adapter, repo: p.repo, id: record.id });
+  assert.equal((await p.get(record.id)).dirty, false);
+  await p.adapter.discard(record.id, (await p.get(record.id)).revision);
+  await p.sync();
 });
 
 test('draft discard, second batch stays separate, rollback removes everything', async () => {
@@ -246,7 +247,7 @@ test('draft discard, second batch stays separate, rollback removes everything', 
   record.ingredients = [line(A1, 10, 1)];
   await p.repo.save(record);
   await p.sync();
-  const rows = await query(ADMIN, 'SELECT batch_ref, total_quantity_kg::float AS kg FROM composition_openings ORDER BY batch_ref');
+  const rows = await query(ADMIN, 'SELECT batch_ref, total_quantity_kg::float AS kg FROM composition_openings WHERE status <> $$Discarded$$ ORDER BY batch_ref');
   assert.deepEqual(rows, [{ batch_ref: 'B-001', kg: 575 }, { batch_ref: 'B-002', kg: 10 }]);
   await p.adapter.discard(record.id, 1);
   await p.sync();

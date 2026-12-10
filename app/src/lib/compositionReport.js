@@ -19,6 +19,8 @@ export function buildCostingPdf(report) {
     body: [
       ['Customer', report.customerName, 'Production date', report.productionDate],
       ['Batch', report.batchRef, 'Supervisor', report.supervisorName],
+      ['Brand', report.brandName || '-', 'Mesh / type', report.meshTypeName || '-'],
+      ...(report.grade ? [['Molasses grade', report.grade, '', '']] : []),
       ['Ingredients / bags', `${report.lines.length} / ${report.totalBags}`, 'Total quantity', `${formatQty(report.totals.totalKg)} kg`],
     ],
   });

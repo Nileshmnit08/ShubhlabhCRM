@@ -8,10 +8,13 @@ import { supabase } from '../services/supabase';
 import {
   COMPOSITION_MASTERS_KEY, COMPOSITION_USER_KEY, createCompositionRepo, createCompositionAdapter,
   createRecord, syncCompositions, keepMine, useServer,
+  createMaterialRequest, createBrandRequest, sendMaterial, applyMaterialResult, isNetworkError,
+  toPayload, fromServer, remapMaterials, isTempId,
 } from '../services/CompositionSync';
+import { DEFAULT_MESH_TYPES } from '../utils/composition';
 
 const CompositionContext = createContext(null);
-const EMPTY_MASTERS = { customers: [], raw_materials: [], user_name: null };
+const EMPTY_MASTERS = { customers: [], raw_materials: [], categories: [], user_name: null };
 
 export function CompositionProvider({ children }) {
   const repo = useRef(null);
@@ -21,6 +24,7 @@ export function CompositionProvider({ children }) {
   const [user, setUser] = useState(null);
   const [records, setRecords] = useState([]);
   const [masters, setMasters] = useState(EMPTY_MASTERS);
+  const [newMaterials, setNewMaterials] = useState([]);
   const [status, setStatus] = useState({ running: false, error: null, offline: false });
   const userRef = useRef(null);
   const chain = useRef(Promise.resolve());
@@ -28,6 +32,8 @@ export function CompositionProvider({ children }) {
   const refresh = async () => {
     const all = await repo.current.list();
     setRecords(all.filter((r) => r.ownerId === userRef.current?.id));
+    const added = await repo.current.listMaterials();
+    setNewMaterials(added.filter((m) => m.ownerId === userRef.current?.id));
   };
 
   const applyUser = async (next) => {
@@ -35,6 +41,7 @@ export function CompositionProvider({ children }) {
     setUser(next);
     const cached = (await deviceStore.loadList(COMPOSITION_MASTERS_KEY)) || [];
     setMasters(cached.find((m) => m.userId === next?.id) || EMPTY_MASTERS);
+    await repo.current.purgeSubmitted();
     await refresh();
   };
 
@@ -48,10 +55,15 @@ export function CompositionProvider({ children }) {
       let offline = false;
       try {
         try {
+          const startedAt = new Date().toISOString();
           const fresh = await adapter.masters();
           const next = { ...fresh, userId: current.id };
           await deviceStore.saveList(COMPOSITION_MASTERS_KEY, [next]);
           setMasters(next);
+          // The downloaded list is now the authority for materials synced before it.
+          const listed = new Set([...fresh.raw_materials, ...(fresh.brands || [])].map((m) => m.id));
+          await repo.current.updateMaterials((all) => all.map((m) => (m.status === 'synced' && (listed.has(m.serverId) || m.syncedAt < startedAt)
+            ? { ...m, listed: true } : m)));
         } catch (e) {
           error = e.message; // cached lists stay usable
         }
@@ -106,7 +118,8 @@ export function CompositionProvider({ children }) {
   useEffect(() => {
     const retry = async () => {
       if (AppState.currentState !== 'active' || !userRef.current) return;
-      const queued = (await repo.current.list()).some((r) => r.ownerId === userRef.current.id && r.dirty && !r.conflict);
+      const queued = (await repo.current.list()).some((r) => r.ownerId === userRef.current.id && r.dirty && !r.conflict)
+        || (await repo.current.listMaterials()).some((m) => m.ownerId === userRef.current.id && m.status === 'pending');
       if (queued) sync();
     };
     const sub = AppState.addEventListener('change', (state) => { if (state === 'active') retry(); });
@@ -130,6 +143,73 @@ export function CompositionProvider({ children }) {
     return record.id;
   };
 
+  /**
+   * Add a material to the CRM master. Online: { outcome: 'created' | 'exists' | 'inactive' |
+   * 'code_taken', material }. No network: kept on the phone, outcome 'pending'.
+   */
+  const addMaterial = (input) => addMaster(createMaterialRequest({ ...input, ownerId: user.id }));
+  /** The same for a brand: 'created' | 'exists' | 'inactive' | 'pending'. */
+  const addBrand = (input) => addMaster(createBrandRequest({ ...input, ownerId: user.id }));
+
+  const addMaster = async (request) => {
+    let entry = request;
+    let outcome = 'pending';
+    let material = null;
+    if (adapter) {
+      try {
+        const out = await sendMaterial(adapter, request);
+        if (out.outcome !== 'created' && out.outcome !== 'exists') return out;
+        entry = applyMaterialResult(request, out, new Date().toISOString());
+        ({ outcome, material } = out);
+      } catch (e) {
+        if (!isNetworkError(e)) throw e;
+      }
+    }
+    await repo.current.updateMaterials((all) => [...all, entry]);
+    await refresh();
+    return {
+      outcome,
+      material: material || { id: entry.tempId, name: entry.name, code: entry.code, default_bag_weight_kg: entry.bagWeightKg },
+    };
+  };
+
+  // A downloaded master list plus the entries added here that it does not contain yet.
+  const withAdded = (listed, kind) => [
+    ...listed,
+    ...newMaterials
+      .filter((m) => (m.kind || 'material') === kind
+        && (m.status === 'pending' || (m.status === 'synced' && !m.listed && !listed.some((x) => x.id === m.serverId))))
+      .map((m) => ({
+        id: m.serverId || m.tempId, name: m.name, code: m.code, default_bag_weight_kg: m.bagWeightKg,
+        note: m.status === 'pending' ? 'Pending Sync' : null,
+      })),
+  ];
+  const materialRows = withAdded(masters.raw_materials, 'material');
+  const brandRows = withAdded(masters.brands || [], 'brand');
+  const meshTypes = masters.mesh_types?.length ? masters.mesh_types : DEFAULT_MESH_TYPES;
+
+  // Admin only (the server enforces it). Online, and never written to this phone.
+  const online = () => {
+    if (!adapter) throw new Error('Cloud is not set up.');
+    return adapter;
+  };
+  const adminSearch = (filters) => online().search(filters);
+  const adminGet = (openingId) => online().get(openingId);
+  /** A correction by an admin: sent at once, with its reason, and logged by the server. */
+  const adminSave = async (record, reason) => {
+    const [ready] = remapMaterials([record], await repo.current.listMaterials());
+    if (isTempId(ready.brandId) || ready.ingredients.some((i) => isTempId(i.rawMaterialId))) {
+      throw new Error('नया माल / ब्रांड अभी CRM में नहीं पहुंचा। पहले सिंक करें (Sync it first).');
+    }
+    return fromServer(await online().save(toPayload(ready), ready.revision, reason));
+  };
+
+  // Removes a locked entry from the list; the submitted record on the server is untouched.
+  const dismiss = async (record) => {
+    await repo.current.remove(record.id);
+    await refresh();
+  };
+
   const discard = async (record) => {
     if (record.revision > 0) {
       if (!adapter) throw new Error('Cloud is not set up.');
@@ -147,7 +227,7 @@ export function CompositionProvider({ children }) {
   };
 
   return (
-    <CompositionContext.Provider value={{ user, records, masters, status, sync, save, edit, create, discard, resolveConflict }}>
+    <CompositionContext.Provider value={{ user, records, masters, materialRows, newMaterials, status, sync, save, edit, create, discard, resolveConflict, addMaterial, isAdmin: masters.is_admin === true, adminSearch, adminGet, adminSave, dismiss, addBrand, brandRows, meshTypes }}>
       {children}
     </CompositionContext.Provider>
   );

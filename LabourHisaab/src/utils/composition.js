@@ -43,6 +43,32 @@ export function openingTotals(ingredients) {
 
 export const formatKg = (kg) => Number(kg || 0).toLocaleString('en-IN', { maximumFractionDigits: 3 });
 
+// ── Classification (proposal 270) ───────────────────────────────────────────
+
+/** Built-in values, used until the master list has been downloaded. Codes match the database. */
+export const DEFAULT_MESH_TYPES = [
+  {
+    code: 'MOLASSES', name: 'Molasses', name_hi: 'शीरा', has_grade: true,
+    grades: [{ code: 'LOW', name: 'Low', name_hi: 'कम' }, { code: 'MEDIUM', name: 'Medium', name_hi: 'मध्यम' }, { code: 'HIGH', name: 'High', name_hi: 'ज़्यादा' }],
+  },
+  { code: 'DRY_POWDER_MESH', name: 'Dry Powder Mesh', name_hi: 'सूखा पाउडर मेश', has_grade: false, grades: [] },
+  { code: 'PELLET_MESH', name: 'Pellet-Based Mesh', name_hi: 'पेलेट मेश', has_grade: false, grades: [] },
+];
+
+/** Choosing a type: a grade survives only for a graded type that offers it. */
+export function pickMeshType(record, type) {
+  const keeps = type.has_grade && (type.grades || []).some((g) => g.code === record.molassesGrade);
+  return { meshType: type.code, meshTypeName: type.name, molassesGrade: keeps ? record.molassesGrade : null };
+}
+
+/** Why the brand / type / grade are not complete, or null. */
+export function classificationError({ brandId, meshType, molassesGrade }, meshTypes = DEFAULT_MESH_TYPES) {
+  if (!brandId) return 'ब्रांड चुनें (Select the brand).';
+  if (!meshType) return 'मेश / प्रोडक्ट टाइप चुनें (Select the mesh / product type).';
+  if (meshTypes.find((t) => t.code === meshType)?.has_grade && !molassesGrade) return 'शीरा ग्रेड चुनें (Select the Molasses grade).';
+  return null;
+}
+
 /** Error text for the header fields, or null. */
 export function headerError({ customerId, productionDate, batchRef }) {
   if (!customerId) return 'पार्टी / ग्राहक चुनें (Select the party).';
@@ -52,9 +78,12 @@ export function headerError({ customerId, productionDate, batchRef }) {
   return null;
 }
 
-/** Why this record cannot be submitted yet, or null. */
-export function submitError(record) {
-  const header = headerError(record);
+/**
+ * Why this record cannot be submitted yet, or null. classify: false for an admin correcting a
+ * record from before brands were recorded.
+ */
+export function submitError(record, { meshTypes, classify = true } = {}) {
+  const header = headerError(record) || (classify ? classificationError(record, meshTypes) : null);
   if (header) return header;
   const list = record.ingredients || [];
   if (!list.length) return 'कम से कम एक माल जोड़ें (Add at least one ingredient).';

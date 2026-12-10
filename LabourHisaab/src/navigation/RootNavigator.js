@@ -13,6 +13,7 @@ import IndividualStatementScreen from '../screens/IndividualStatementScreen';
 import SettingsScreen from '../screens/SettingsScreen';
 import CompositionListScreen from '../screens/CompositionListScreen';
 import CompositionEditorScreen from '../screens/CompositionEditorScreen';
+import CompositionAdminScreen from '../screens/CompositionAdminScreen';
 
 const Stack = createNativeStackNavigator();
 
@@ -31,6 +32,7 @@ export default function RootNavigator() {
         {/* Composition Material Opening (opened from the left menu) */}
         <Stack.Screen name="CompositionList" component={CompositionListScreen} />
         <Stack.Screen name="CompositionEditor" component={CompositionEditorScreen} />
+        <Stack.Screen name="CompositionAdmin" component={CompositionAdminScreen} />
 
         {/* Individual Labour History & Detail */}
         <Stack.Screen

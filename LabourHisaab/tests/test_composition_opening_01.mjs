@@ -5,7 +5,7 @@ import { ingredientKg, openingTotals, ingredientError, submitError, searchMaster
 import { createRecord, createCompositionRepo, syncCompositions, syncState } from '../src/services/CompositionSync.js';
 
 const ing = (bagWeightKg, bags, openingStatus = 'Opened') => ({ id: `${bagWeightKg}x${bags}`, rawMaterialId: 'm', bagWeightKg, bags, openingStatus });
-const HEADER = { customerId: 'c', productionDate: '2026-12-05', batchRef: 'B-1' };
+const HEADER = { customerId: 'c', productionDate: '2026-12-05', batchRef: 'B-1', brandId: 'br', meshType: 'PELLET_MESH' };
 
 test('5×50, 2×100, 4×25 = 250, 200, 100; 11 bags, 550 kg', () => {
   const lines = [ing(50, 5), ing(100, 2), ing(25, 4)];

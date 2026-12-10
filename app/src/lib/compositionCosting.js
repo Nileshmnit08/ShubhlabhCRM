@@ -132,3 +132,36 @@ export const formatRupee = (value) => (value === null || value === undefined ? '
 export const formatQty = (value) => Number(value || 0).toLocaleString('en-IN', { maximumFractionDigits: 3 });
 
 export const isNotInstalled = (error) => ['42P01', 'PGRST205', 'PGRST202', 'PGRST200'].includes(error?.code);
+
+// ── Brand / type filters (proposal 270) ─────────────────────────────────────
+
+/** Used until the type master is read, and by tests. */
+export const GRADED_TYPES = [{ code: 'MOLASSES', has_grade: true }];
+
+/**
+ * Narrow a composition_openings query. Everything combines; brands and types are matched by id and
+ * code. A grade is applied only when the chosen type has grades, and a record without a grade never
+ * matches one.
+ */
+export function applyOpeningFilters(query, filters, meshTypes = GRADED_TYPES) {
+  const { customerId, brandId, meshType, grade, dateFrom, dateTo, batch } = filters;
+  let q = query;
+  if (customerId) q = q.eq('customer_id', customerId);
+  if (brandId) q = q.eq('brand_id', brandId);
+  if (meshType) q = q.eq('mesh_type', meshType);
+  if (grade && meshTypes.some((t) => t.code === meshType && t.has_grade)) q = q.eq('molasses_grade', grade);
+  if (dateFrom) q = q.gte('production_date', dateFrom);
+  if (dateTo) q = q.lte('production_date', dateTo);
+  const text = String(batch || '').trim();
+  if (text) q = q.ilike('batch_ref', `%${text.replace(/[\\%_]/g, '\\$&')}%`);
+  return q;
+}
+
+/** Where costing stands for one opening with its composition_costings embedded. */
+export function costingStatus(opening) {
+  if (opening.status !== 'Submitted') return '—';
+  const saved = opening.composition_costings || [];
+  if (!saved.length) return 'Not costed';
+  const latest = saved.reduce((a, b) => (b.revision_no > a.revision_no ? b : a));
+  return latest.opening_revision === opening.revision ? `Costed (rev ${latest.revision_no})` : 'Needs re-costing';
+}

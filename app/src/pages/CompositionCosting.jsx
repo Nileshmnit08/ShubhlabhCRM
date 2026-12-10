@@ -1,8 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlaskConical, RefreshCw, AlertCircle, PlugZap, Save, Printer, FileDown, History, ChevronDown, ChevronRight } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import { COST_FIELDS, computeCosting, suggestRate, buildRatePayload, formatRupee, formatQty, isNotInstalled } from '../lib/compositionCosting';
+import {
+  COST_FIELDS, computeCosting, suggestRate, buildRatePayload, formatRupee, formatQty, isNotInstalled,
+  applyOpeningFilters, costingStatus,
+} from '../lib/compositionCosting';
 import { buildCostingPdf } from '../lib/compositionReport';
+import CompositionBrands from '../components/CompositionBrands';
 
 /**
  * SL-COMPOSITION-OPENING-COSTING-02: manufacturing cost of one composition batch (admin only).
@@ -18,6 +22,9 @@ const field = { width: '100%', padding: '0.5rem 0.65rem', border: '1px solid var
 const panel = { padding: '1.1rem', marginBottom: '1rem' };
 const h2 = { fontSize: '1.05rem', fontWeight: 600, marginBottom: '0.75rem' };
 
+const PAGE_LIMIT = 200;
+const NO_FILTERS = { customerText: '', customerId: '', brandId: '', meshType: '', grade: '', dateFrom: '', dateTo: '', batch: '' };
+const GRADE_NAMES = { LOW: 'Low', MEDIUM: 'Medium', HIGH: 'High' };
 const emptyCosts = () => Object.fromEntries(COST_FIELDS.map((f) => [f.key, '0']));
 const showDate = (ymd) => (ymd ? ymd.split('-').reverse().join('-') : '—');
 const showStamp = (iso) => (iso ? new Date(iso).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' }) : '—');
@@ -26,10 +33,11 @@ const must = ({ data, error }) => { if (error) throw error; return data; };
 export default function CompositionCosting() {
   const [state, setState] = useState('loading'); // loading | ready | not_installed | error
   const [errorText, setErrorText] = useState('');
-  const [openings, setOpenings] = useState([]);
-  const [customerText, setCustomerText] = useState('');
-  const [customerId, setCustomerId] = useState('');
+  const [openings, setOpenings] = useState(null); // null while searching
+  const [filters, setFilters] = useState(NO_FILTERS);
   const [customers, setCustomers] = useState([]);
+  const [brands, setBrands] = useState(null); // null until proposal 270 is applied
+  const [meshTypes, setMeshTypes] = useState([]);
   const [openingId, setOpeningId] = useState(null);
   const [batch, setBatch] = useState(null); // { status, opening, history, audit, prices, lookups }
   const [rates, setRates] = useState({}); // opening ingredient id → { value, suggestion }
@@ -41,6 +49,17 @@ export default function CompositionCosting() {
   const [notice, setNotice] = useState(null);
   const requestId = useRef(null);
   const loadSeq = useRef(0);
+  const searchSeq = useRef(0);
+
+  const loadBrands = useCallback(async () => {
+    const [list, types] = await Promise.all([
+      supabase.from('brands').select('id, name, description, active, created_by_name, created_at').order('name').limit(1000),
+      supabase.from('composition_mesh_types').select('code, name, has_grade, sort_order, composition_mesh_grades(code, name, sort_order)').order('sort_order'),
+    ]);
+    if (isNotInstalled(list.error)) { setBrands(null); setMeshTypes([]); return; }
+    setBrands(must(list) || []);
+    setMeshTypes(must(types) || []);
+  }, []);
 
   const loadCustomers = useCallback(async () => {
     setState('loading');
@@ -51,43 +70,47 @@ export default function CompositionCosting() {
         const rows = must(await supabase.from('crm_parties').select('id, display_name, city').order('display_name').order('id').range(from, from + 999)) || [];
         list.push(...rows);
         if (rows.length < 1000) break;
-      }      must(await supabase.from('composition_openings').select('id').limit(1));
+      }
+      must(await supabase.from('composition_openings').select('id').limit(1));
+      await loadBrands();
       setCustomers(list);
       setState('ready');
     } catch (e) {
       if (isNotInstalled(e)) setState('not_installed');
       else { setErrorText(e?.message || 'Unknown error'); setState('error'); }
     }
-  }, []);
+  }, [loadBrands]);
 
   useEffect(() => { loadCustomers(); }, [loadCustomers]);
 
   const customerLabel = (c) => (c.city ? `${c.display_name} — ${c.city}` : c.display_name);
   const customerByLabel = useMemo(() => new Map(customers.map((c) => [customerLabel(c), c.id])), [customers]);
 
-  const loadOpenings = useCallback(async (id) => {
-    const seq = ++loadSeq.current;
+  const unknownCustomer = Boolean(filters.customerText.trim()) && !filters.customerId;
+  const gradedType = meshTypes.find((t) => t.code === filters.meshType && t.has_grade);
+  const grades = [...(gradedType?.composition_mesh_grades || [])].sort((a, b) => a.sort_order - b.sort_order);
+
+  const loadOpenings = useCallback(async () => {
+    const seq = ++searchSeq.current;
+    // A half-typed customer name must not show every customer's records as theirs.
+    if (unknownCustomer) { setOpenings([]); return; }
     setOpenings(null);
     try {
-      const rows = must(await supabase.from('composition_openings').select('*').eq('customer_id', id)
-        .neq('status', 'Discarded').order('production_date', { ascending: false }).order('created_at', { ascending: false }));
-      if (seq === loadSeq.current) setOpenings(rows || []);
+      const query = supabase.from('composition_openings').select('*, composition_costings(revision_no, opening_revision)').neq('status', 'Discarded');
+      const rows = must(await applyOpeningFilters(query, filters, meshTypes)
+        .order('production_date', { ascending: false }).order('created_at', { ascending: false }).limit(PAGE_LIMIT));
+      if (seq === searchSeq.current) setOpenings(rows || []);
     } catch (e) {
-      if (seq === loadSeq.current) { setOpenings([]); setNotice({ kind: 'error', text: `Could not load production records: ${e.message}` }); }
+      if (seq === searchSeq.current) { setOpenings([]); setNotice({ kind: 'error', text: `Could not load production records: ${e.message}` }); }
     }
-  }, []);
+  }, [filters, meshTypes, unknownCustomer]);
 
-  const clearBatch = () => { setOpeningId(null); setBatch(null); setRates({}); setCosts(emptyCosts()); setViewing(null); setDirty(false); };
+  useEffect(() => { if (state === 'ready') loadOpenings(); }, [state, loadOpenings]);
 
-  const chooseCustomer = (text) => {
-    setCustomerText(text);
-    const id = customerByLabel.get(text) || '';
-    if (id === customerId) return;
-    setCustomerId(id);
-    setNotice(null);
-    clearBatch();
-    if (id) loadOpenings(id);
-  };
+  const clearBatch = () => { loadSeq.current += 1; setOpeningId(null); setBatch(null); setRates({}); setCosts(emptyCosts()); setViewing(null); setDirty(false); };
+
+  const setFilter = (patch) => { setFilters((f) => ({ ...f, ...patch })); setNotice(null); clearBatch(); };
+  const chooseCustomer = (text) => setFilter({ customerText: text, customerId: customerByLabel.get(text) || '' });
 
   const openBatch = useCallback(async (id, { keepNotice = false } = {}) => {
     const seq = ++loadSeq.current;
@@ -180,6 +203,7 @@ export default function CompositionCosting() {
       }));
       setNotice({ kind: 'success', text: 'Costing saved as a new revision.' });
       await openBatch(batch.opening.id, { keepNotice: true });
+      loadOpenings(); // the costing status column changed
     } catch (e) {
       setNotice({ kind: 'error', text: `Not saved: ${e?.message || e}` });
     } finally {
@@ -195,6 +219,9 @@ export default function CompositionCosting() {
       productionDate: showDate(header.production_date),
       batchRef: header.batch_ref,
       supervisorName: header.supervisor_name,
+      brandName: header.brand_name,
+      meshTypeName: header.mesh_type_name,
+      grade: GRADE_NAMES[header.molasses_grade] || header.molasses_grade,
       totalBags: header.total_bags,
       lines: lines.map((l, i) => ({ ...l, amount: totals.rows[i].amount })),
       costs: shownCosts,
@@ -240,7 +267,9 @@ export default function CompositionCosting() {
   }
 
   const summary = header && [
-    ['Customer', header.customer_name], ['Production date', showDate(header.production_date)], ['Batch', header.batch_ref],
+    ['Customer', header.customer_name], ['Brand', header.brand_name || '—'], ['Mesh / type', header.mesh_type_name || '—'],
+    ...(header.molasses_grade ? [['Molasses grade', GRADE_NAMES[header.molasses_grade] || header.molasses_grade]] : []),
+    ['Production date', showDate(header.production_date)], ['Batch', header.batch_ref],
     ['Supervisor', header.supervisor_name], ['Ingredients', lines.length], ['Total bags', header.total_bags],
     ['Total quantity', `${formatQty(totals.totalKg)} kg`],
   ];
@@ -260,48 +289,94 @@ export default function CompositionCosting() {
       )}
 
       <div className="glass-panel" style={panel}>
-        <h2 style={h2}>1. Customer</h2>
-        <input style={{ ...field, maxWidth: 480 }} list="composition-customers" value={customerText} placeholder="Type to search customers"
-          aria-label="Customer" onChange={(e) => chooseCustomer(e.target.value)} />
-        <datalist id="composition-customers">
-          {customers.map((c) => <option key={c.id} value={customerLabel(c)} />)}
-        </datalist>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+          <h2 style={h2}>1. Find production records</h2>
+          <button className="btn btn-secondary" onClick={() => setFilter(NO_FILTERS)}>Clear filters</button>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.75rem', fontSize: '0.8rem' }}>
+          <label>Customer
+            <input style={field} list="composition-customers" value={filters.customerText} placeholder="All customers"
+              aria-label="Customer" onChange={(e) => chooseCustomer(e.target.value)} />
+          </label>
+          <datalist id="composition-customers">
+            {customers.map((c) => <option key={c.id} value={customerLabel(c)} />)}
+          </datalist>
+          {brands && (
+            <>
+              <label>Brand
+                <select style={field} aria-label="Brand" value={filters.brandId} onChange={(e) => setFilter({ brandId: e.target.value })}>
+                  <option value="">All brands</option>
+                  {brands.map((b) => <option key={b.id} value={b.id}>{b.name}{b.active ? '' : ' (inactive)'}</option>)}
+                </select>
+              </label>
+              <label>Mesh / product type
+                <select style={field} aria-label="Mesh type" value={filters.meshType} onChange={(e) => setFilter({ meshType: e.target.value, grade: '' })}>
+                  <option value="">All types</option>
+                  {meshTypes.map((m) => <option key={m.code} value={m.code}>{m.name}</option>)}
+                </select>
+              </label>
+              {gradedType && (
+                <label>Molasses grade
+                  <select style={field} aria-label="Molasses grade" value={filters.grade} onChange={(e) => setFilter({ grade: e.target.value })}>
+                    <option value="">All grades</option>
+                    {grades.map((g) => <option key={g.code} value={g.code}>{g.name}</option>)}
+                  </select>
+                </label>
+              )}
+            </>
+          )}
+          <label>Produced from
+            <input style={field} type="date" aria-label="Produced from" value={filters.dateFrom} onChange={(e) => setFilter({ dateFrom: e.target.value })} />
+          </label>
+          <label>Produced to
+            <input style={field} type="date" aria-label="Produced to" value={filters.dateTo} onChange={(e) => setFilter({ dateTo: e.target.value })} />
+          </label>
+          <label>Batch
+            <input style={field} aria-label="Batch" value={filters.batch} onChange={(e) => setFilter({ batch: e.target.value })} />
+          </label>
+        </div>
+        {!brands && <p className="text-secondary" style={{ marginTop: 8 }}>Brand, mesh type and grade filters appear after proposal 270 is applied in Supabase.</p>}
+        {unknownCustomer && <p className="text-secondary" style={{ marginTop: 8 }}>Choose a customer from the list, or clear the field to see all customers.</p>}
       </div>
 
-      {customerId && (
-        <div className="glass-panel" style={panel}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <h2 style={h2}>2. Production record</h2>
-            <button className="btn btn-secondary" onClick={() => { clearBatch(); loadOpenings(customerId); }}><RefreshCw size={14} /> Refresh</button>
-          </div>
-          {openings === null ? <p className="text-secondary">Loading…</p> : openings.length === 0 ? (
-            <p className="text-secondary">No composition openings recorded for this customer yet.</p>
-          ) : (
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                <thead><tr>{['Production date', 'Batch', 'Supervisor', 'Status', 'Ingredients', 'Total (kg)', ''].map((h) => <th key={h} style={th}>{h}</th>)}</tr></thead>
-                <tbody>
-                  {openings.map((o) => (
-                    <tr key={o.id} style={{ background: o.id === openingId ? 'rgba(22,138,69,0.08)' : undefined }}>
-                      <td style={td}>{showDate(o.production_date)}</td>
-                      <td style={td}>{o.batch_ref}</td>
-                      <td style={td}>{o.supervisor_name}</td>
-                      <td style={{ ...td, fontWeight: 600, color: o.status === 'Submitted' ? 'var(--success, #168A45)' : 'var(--warning, #B54708)' }}>{o.status}</td>
-                      <td style={num}>{o.ingredient_count}</td>
-                      <td style={num}>{formatQty(o.total_quantity_kg)}</td>
-                      <td style={td}>
-                        {o.status === 'Submitted'
-                          ? <button className="btn btn-secondary" onClick={() => openBatch(o.id)}>Select</button>
-                          : <span className="text-secondary">Not submitted yet</span>}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+      <div className="glass-panel" style={panel}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <h2 style={h2}>2. Production records{openings?.length ? ` (${openings.length})` : ''}</h2>
+          <button className="btn btn-secondary" onClick={() => { clearBatch(); loadOpenings(); }}><RefreshCw size={14} /> Refresh</button>
         </div>
-      )}
+        {openings === null ? <p className="text-secondary">Loading…</p> : openings.length === 0 ? (
+          <p className="text-secondary">No composition openings match.</p>
+        ) : (
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+              <thead><tr>{['Customer', 'Brand', 'Mesh / type', 'Grade', 'Production date', 'Batch', 'Supervisor', 'Ingredients', 'Total (kg)', 'Opening', 'Costing', ''].map((h) => <th key={h} style={th}>{h}</th>)}</tr></thead>
+              <tbody>
+                {openings.map((o) => (
+                  <tr key={o.id} style={{ background: o.id === openingId ? 'rgba(22,138,69,0.08)' : undefined }}>
+                    <td style={td}>{o.customer_name}</td>
+                    <td style={td}>{o.brand_name || '—'}</td>
+                    <td style={td}>{o.mesh_type_name || '—'}</td>
+                    <td style={td}>{GRADE_NAMES[o.molasses_grade] || o.molasses_grade || '—'}</td>
+                    <td style={{ ...td, whiteSpace: 'nowrap' }}>{showDate(o.production_date)}</td>
+                    <td style={td}>{o.batch_ref}</td>
+                    <td style={td}>{o.supervisor_name}</td>
+                    <td style={num}>{o.ingredient_count}</td>
+                    <td style={num}>{formatQty(o.total_quantity_kg)}</td>
+                    <td style={{ ...td, fontWeight: 600, color: o.status === 'Submitted' ? 'var(--success, #168A45)' : 'var(--warning, #B54708)' }}>{o.status}</td>
+                    <td style={td}>{costingStatus(o)}</td>
+                    <td style={td}>
+                      {o.status === 'Submitted'
+                        ? <button className="btn btn-secondary" onClick={() => openBatch(o.id)}>Select</button>
+                        : <span className="text-secondary">Not submitted yet</span>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {openings?.length === PAGE_LIMIT && <p className="text-secondary" style={{ marginTop: 8 }}>Showing the newest {PAGE_LIMIT}. Narrow the filters to see older records.</p>}
+      </div>
 
       {batch?.status === 'loading' && <div className="glass-panel" style={panel}>Loading formulation…</div>}
       {batch?.status === 'error' && (
@@ -465,6 +540,8 @@ export default function CompositionCosting() {
           </details>
         </>
       )}
+
+      {brands && <CompositionBrands brands={brands} onChanged={loadBrands} />}
     </div>
   );
 }
@@ -476,6 +553,7 @@ function AuditValue({ label, value }) {
       {!value ? <p className="text-secondary">—</p> : (
         <ul style={{ margin: '4px 0 0 18px' }}>
           <li>Batch {value.batch_ref} · {showDate(value.production_date)} · {value.status}</li>
+          {value.brand_name && <li>{value.brand_name} · {[value.mesh_type, value.molasses_grade].filter(Boolean).join(' · ')}</li>}
           {(value.ingredients || []).map((i) => (
             <li key={i.id}>{i.raw_material_name}: {formatQty(i.bag_weight_kg)} kg × {i.bags} ({i.opening_status})</li>
           ))}
