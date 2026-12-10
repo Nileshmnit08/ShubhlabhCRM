@@ -50,7 +50,7 @@ Only a CRM admin can open the page, read costing data or save, enforced by the d
 | Previous costing flow with 271 missing (mocked) | passed, no row actions shown |
 | Local `npm run build` | passed |
 | Lint on the changed CRM files | no findings |
-| Vercel production build | **not run** |
+| Vercel build of `localWork` commit 708aca1 (branch deployment, three projects) | succeeded |
 | Live Supabase | **not tested** |
 
 LabourHisaab code is unchanged, so its tests were not rerun.
@@ -63,5 +63,5 @@ LabourHisaab code is unchanged, so its tests were not rerun.
 
 ## Release steps
 1. Apply `271_sprint_...sql` in Supabase, then `271_verify_...sql` (all `ok = true`).
-2. Check the Vercel build of `localWork`.
+2. Open the Composition Costing page on the `localWork` deployment.
 3. On one test batch: edit, delete, add, save, reopen, view revision 1.
