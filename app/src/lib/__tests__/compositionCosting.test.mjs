@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { computeCosting, suggestRate, buildRatePayload, toScaled, applyOpeningFilters, costingStatus } from '../compositionCosting.js';
+import { computeCosting, suggestRate, buildRatePayload, toScaled, applyOpeningFilters, costingStatus, autoQuantity, lineError, lineAdjustment, isManualQuantity, openingLine, buildWorkingLines, needsReason, buildLinePayload } from '../compositionCosting.js';
 import { getNavItemById, SECTION_IDS } from '../navConfig.js';
 
 const LINES = [{ id: 'a', quantityKg: 250, rate: '35' }, { id: 'b', quantityKg: 200, rate: '28' }, { id: 'c', quantityKg: 100, rate: '32' }];
@@ -65,4 +65,53 @@ test('costing status follows the newest revision', () => {
   const saved = [{ revision_no: 2, opening_revision: 3 }, { revision_no: 1, opening_revision: 2 }];
   assert.equal(costingStatus({ ...opening, composition_costings: saved }), 'Costed (rev 2)');
   assert.equal(costingStatus({ ...opening, revision: 4, composition_costings: saved }), 'Needs re-costing');
+});
+
+const OPENED = [
+  { id: 'i1', raw_material_id: 'm1', raw_material_name: 'A1', bags: 5, bag_weight_kg: '50.000', total_kg: '250.000' },
+  { id: 'i2', raw_material_id: 'm2', raw_material_name: 'B1', bags: 2, bag_weight_kg: '100.000', total_kg: '200.000' },
+];
+const revision = (lines, removed_lines = []) => ({
+  removed_lines,
+  composition_costing_ingredients: lines.map((l, n) => ({ line_no: n + 1, line_key: l.opening_ingredient_id || 'added', rate_per_kg: '30', adjustment: l.opening_ingredient_id ? 'Edited' : 'Added', ...l })),
+});
+
+test('quantity follows bags × weight; manual quantity and bad input are told apart', () => {
+  assert.equal(autoQuantity('3', '33.333'), '99.999');
+  assert.equal(autoQuantity('1.5', '50'), '');
+  const line = openingLine(OPENED[0]);
+  assert.equal(lineAdjustment(line), 'Original');
+  assert.equal(lineAdjustment({ ...line, quantityKg: '240' }), 'Edited');
+  assert.equal(isManualQuantity({ ...line, quantityKg: '240' }), true);
+  assert.equal(isManualQuantity(line), false);
+  assert.equal(lineError(line), null);
+  for (const bad of [{ bags: '0' }, { bags: '1.5' }, { bagWeightKg: '0' }, { quantityKg: '' }, { materialId: '' }, { rate: '-1' }]) {
+    assert.ok(lineError({ ...line, ...bad }), JSON.stringify(bad));
+  }
+});
+
+test('working copy keeps adjustments, removals and added lines', () => {
+  const latest = revision([
+    { opening_ingredient_id: 'i1', raw_material_id: 'm1', raw_material_name: 'A1', bags: 4, bag_weight_kg: 50, quantity_kg: 200,
+      original_material_id: 'm1', original_material_name: 'A1', original_bags: 5, original_bag_weight_kg: 50, original_quantity_kg: 250 },
+    { opening_ingredient_id: null, raw_material_id: 'm3', raw_material_name: 'C1', bags: 1, bag_weight_kg: 25, quantity_kg: 25 },
+  ], [{ opening_ingredient_id: 'i2', raw_material_id: 'm2', raw_material_name: 'B1', bags: 2, bag_weight_kg: 100, quantity_kg: 200 }]);
+  const same = buildWorkingLines(OPENED, latest);
+  assert.deepEqual(same.lines.map((l) => [l.name, l.quantityKg, l.rate]), [['A1', '200', '30'], ['C1', '25', '30']]);
+  assert.deepEqual([same.removed.map((l) => l.name), same.notCarried], [['B1'], []]);
+
+  // The opening was corrected: corrected lines win and are reported; the added line stays.
+  const corrected = buildWorkingLines(OPENED.map((r) => ({ ...r, bags: r.bags + 1, total_kg: (r.bags + 1) * Number(r.bag_weight_kg) })), latest);
+  assert.deepEqual(corrected.lines.map((l) => [l.name, l.quantityKg, l.rate]), [['A1', '300', '30'], ['B1', '300', ''], ['C1', '25', '30']]);
+  assert.deepEqual([corrected.removed, corrected.notCarried], [[], ['A1', 'B1']]);
+});
+
+test('a reason is needed for material or quantity changes only; payload carries the line', () => {
+  const basis = OPENED.map(openingLine);
+  assert.equal(needsReason(basis.map((l) => ({ ...l, rate: '9', remarks: 'x' })), basis), false);
+  assert.equal(needsReason(basis.slice(1), basis), true);
+  assert.equal(needsReason([basis[0], { ...basis[1], bags: '3' }], basis), true);
+  const [payload] = buildLinePayload([{ ...basis[0], rate: ' 35 ', remarks: ' ' }]);
+  assert.deepEqual([payload.line_key, payload.opening_ingredient_id, payload.quantity_kg, payload.rate_per_kg, payload.remarks, payload.rate_source],
+    ['i1', 'i1', '250', '35', null, 'Manual']);
 });

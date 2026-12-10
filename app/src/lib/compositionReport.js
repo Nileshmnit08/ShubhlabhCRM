@@ -32,6 +32,14 @@ export function buildCostingPdf(report) {
     foot: [['Total', report.totalBags, '', formatQty(report.totals.totalKg), '', rs(report.totals.rawMaterialCost)]],
     styles: { fontSize: 9 },
   });
+  if (report.removed?.length) {
+    autoTable(doc, {
+      startY: doc.lastAutoTable.finalY + 2,
+      theme: 'plain',
+      styles: { fontSize: 8, cellPadding: 1 },
+      body: [[`Removed from the supervisor's opening: ${report.removed.join(', ')}`]],
+    });
+  }
   autoTable(doc, {
     startY: doc.lastAutoTable.finalY + 6,
     theme: 'grid',

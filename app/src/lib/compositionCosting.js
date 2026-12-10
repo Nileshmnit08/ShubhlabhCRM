@@ -165,3 +165,118 @@ export function costingStatus(opening) {
   const latest = saved.reduce((a, b) => (b.revision_no > a.revision_no ? b : a));
   return latest.opening_revision === opening.revision ? `Costed (rev ${latest.revision_no})` : 'Needs re-costing';
 }
+
+// ── Costing formulation: management's copy of the opening (proposal 271) ────
+
+/** bags × bag weight without float drift; '' while either is not usable. */
+export function autoQuantity(bags, bagWeightKg) {
+  const n = toScaled(bags, 0);
+  const w = toScaled(bagWeightKg, 3);
+  return n === null || w === null ? '' : String(Number(n * w) / 1000);
+}
+
+const same = (a, b, decimals) => toScaled(a, decimals) === toScaled(b, decimals);
+
+/** 'Added' | 'Edited' | 'Original': how a line differs from what the supervisor opened. */
+export function lineAdjustment(line) {
+  const o = line.original;
+  if (!o) return 'Added';
+  return line.materialId === o.materialId && same(line.bags, o.bags, 0) && same(line.bagWeightKg, o.bagWeightKg, 3)
+    && same(line.quantityKg, o.quantityKg, 3) ? 'Original' : 'Edited';
+}
+
+export const isManualQuantity = (line) => !same(line.quantityKg, autoQuantity(line.bags, line.bagWeightKg), 3);
+
+/** Why a line cannot be used, or null. A blank rate is allowed until saving. */
+export function lineError(line) {
+  const bags = toScaled(line.bags, 0);
+  const weight = toScaled(line.bagWeightKg, 3);
+  const quantity = toScaled(line.quantityKg, 3);
+  if (!line.materialId) return 'Choose a raw material from the list.';
+  if (bags === null || bags < big(1) || bags > big(100000)) return 'Number of bags must be a whole number above 0.';
+  if (weight === null || weight <= big(0) || weight > big(5000000)) return 'Bag weight must be above 0, up to 5000 kg (3 decimals).';
+  if (quantity === null || quantity <= big(0) || quantity > big(100000000000)) return 'Total quantity must be above 0 (3 decimals).';
+  if (String(line.rate ?? '').trim() !== '' && toScaled(line.rate, 4) === null) return 'Rate per kg must be 0 or more (4 decimals).';
+  return null;
+}
+
+const asNumberText = (v) => String(Number(v));
+
+/** A line of the supervisor's opening, as the starting point of a costing. */
+export function openingLine(row) {
+  const original = {
+    materialId: row.raw_material_id, name: row.raw_material_name, bags: asNumberText(row.bags),
+    bagWeightKg: asNumberText(row.bag_weight_kg), quantityKg: asNumberText(row.total_kg ?? row.quantity_kg),
+  };
+  return { key: row.id, openingIngredientId: row.id, ...original, rate: '', remarks: '', original };
+}
+
+/** A line of a saved revision (revisions made before 271 have no adjustment columns). */
+export function savedLine(row) {
+  const original = row.adjustment === 'Added' ? null : {
+    materialId: row.original_material_id || row.raw_material_id,
+    name: row.original_material_name || row.raw_material_name,
+    bags: asNumberText(row.original_bags ?? row.bags),
+    bagWeightKg: asNumberText(row.original_bag_weight_kg ?? row.bag_weight_kg),
+    quantityKg: asNumberText(row.original_quantity_kg ?? row.quantity_kg),
+  };
+  return {
+    key: row.line_key || row.opening_ingredient_id, openingIngredientId: row.opening_ingredient_id || null,
+    materialId: row.raw_material_id, name: row.raw_material_name, bags: asNumberText(row.bags),
+    bagWeightKg: asNumberText(row.bag_weight_kg), quantityKg: asNumberText(row.quantity_kg),
+    rate: asNumberText(row.rate_per_kg), remarks: row.remarks || '', original, saved: row,
+  };
+}
+
+const unchanged = (a, b) => a.materialId === b.materialId && same(a.bags, b.bags, 0)
+  && same(a.bagWeightKg, b.bagWeightKg, 3) && same(a.quantityKg, b.quantityKg, 3);
+
+/**
+ * The working copy: the latest revision's adjustments applied to the opening as it is now. Where a
+ * later correction changed an opening line, the corrected line wins and its name is reported.
+ */
+export function buildWorkingLines(openingRows, latest) {
+  const saved = (latest?.composition_costing_ingredients || []).map(savedLine).sort((a, b) => a.saved.line_no - b.saved.line_no);
+  const removedBefore = latest?.removed_lines || [];
+  const lines = [];
+  const removed = [];
+  const notCarried = [];
+  for (const row of openingRows) {
+    const fresh = openingLine(row);
+    const kept = saved.find((l) => l.openingIngredientId === row.id);
+    const gone = removedBefore.find((r) => r.opening_ingredient_id === row.id);
+    if (kept && unchanged(kept.original, fresh.original)) {
+      lines.push(kept);
+    } else if (gone && unchanged(openingLine({ ...gone, id: row.id }).original, fresh.original)) {
+      removed.push(fresh);
+    } else {
+      if (kept && lineAdjustment(kept) === 'Edited') notCarried.push(fresh.name);
+      if (gone) notCarried.push(fresh.name);
+      // The rate survives a quantity correction, not a change of material.
+      lines.push(kept && kept.materialId === fresh.materialId ? { ...fresh, rate: kept.rate, saved: kept.saved } : fresh);
+    }
+  }
+  lines.push(...saved.filter((l) => !l.openingIngredientId));
+  return { lines, removed, notCarried };
+}
+
+/** The p_lines argument of co_save_costing_lines. */
+export function buildLinePayload(lines) {
+  return lines.map((l) => {
+    const { opening_ingredient_id: _unused, ...rate } = buildRatePayload([{ id: l.key }], { [l.key]: { value: l.rate, suggestion: l.suggestion } })[0];
+    return {
+      line_key: l.key, opening_ingredient_id: l.openingIngredientId, raw_material_id: l.materialId,
+      bags: String(l.bags).trim(), bag_weight_kg: String(l.bagWeightKg).trim(), quantity_kg: String(l.quantityKg).trim(),
+      remarks: String(l.remarks || '').trim() || null, ...rate,
+    };
+  });
+}
+
+/** True when materials or quantities differ from `basis` (the last revision, or the opening). */
+export function needsReason(lines, basis) {
+  if (lines.length !== basis.length) return true;
+  return lines.some((l) => {
+    const b = basis.find((x) => x.key === l.key);
+    return !b || !unchanged(l, b);
+  });
+}

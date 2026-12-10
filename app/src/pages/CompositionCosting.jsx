@@ -1,24 +1,33 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FlaskConical, RefreshCw, AlertCircle, PlugZap, Save, Printer, FileDown, History, ChevronDown, ChevronRight } from 'lucide-react';
+import { FlaskConical, RefreshCw, AlertCircle, PlugZap, Save, Printer, FileDown, History, ChevronDown, ChevronRight, Pencil, Trash2, Plus } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import {
   COST_FIELDS, computeCosting, suggestRate, buildRatePayload, formatRupee, formatQty, isNotInstalled,
-  applyOpeningFilters, costingStatus,
+  applyOpeningFilters, costingStatus, buildWorkingLines, savedLine, openingLine, lineAdjustment, isManualQuantity, lineError,
+  needsReason, buildLinePayload,
 } from '../lib/compositionCosting';
+import { EditLineDialog, DeleteLineDialog } from '../components/CostingLineDialog';
 import { buildCostingPdf } from '../lib/compositionReport';
 import CompositionBrands from '../components/CompositionBrands';
 
 /**
  * SL-COMPOSITION-OPENING-COSTING-02: manufacturing cost of one composition batch (admin only).
  *
- * Ingredients and quantities are read from the opening saved by LabourHisaab and cannot be
- * edited here. The only write is co_save_costing, which recomputes every amount in the database.
+ * The costing starts from the opening saved by LabourHisaab. Management may add, edit and remove
+ * lines in the costing copy (CRM-COMPOSITION-COSTING-RAW-MATERIAL-CRUD-01); the opening itself is
+ * never written here. Saving goes through co_save_costing_lines, which recomputes every amount,
+ * stores a new revision and logs the differences.
  */
 
 const th = { padding: '0.55rem 0.7rem', textAlign: 'left', fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)', borderBottom: '1px solid var(--border)', whiteSpace: 'nowrap' };
 const td = { padding: '0.55rem 0.7rem', fontSize: '0.88rem', borderBottom: '1px solid var(--border)', verticalAlign: 'top' };
 const num = { ...td, textAlign: 'right', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' };
 const field = { width: '100%', padding: '0.5rem 0.65rem', border: '1px solid var(--border)', borderRadius: 8, background: 'var(--bg-surface)', color: 'var(--text-primary)' };
+// The formulation table has many columns: tighter cells, and the material name stays in view.
+const lth = { ...th, padding: '0.5rem 0.4rem', whiteSpace: 'normal' };
+const ltd = { ...td, padding: '0.55rem 0.4rem' };
+const lnum = { ...num, padding: '0.55rem 0.4rem' };
+const pinned = { position: 'sticky', left: 0, background: 'var(--bg-surface)', zIndex: 1, minWidth: 96 };
 const panel = { padding: '1.1rem', marginBottom: '1rem' };
 const h2 = { fontSize: '1.05rem', fontWeight: 600, marginBottom: '0.75rem' };
 
@@ -40,7 +49,9 @@ export default function CompositionCosting() {
   const [meshTypes, setMeshTypes] = useState([]);
   const [openingId, setOpeningId] = useState(null);
   const [batch, setBatch] = useState(null); // { status, opening, history, audit, prices, lookups }
-  const [rates, setRates] = useState({}); // opening ingredient id → { value, suggestion }
+  const [work, setWork] = useState({ lines: [], removed: [], notCarried: [] }); // the costing formulation being edited
+  const [reason, setReason] = useState('');
+  const [dialog, setDialog] = useState(null); // { type: 'edit' | 'delete', line }
   const [costs, setCosts] = useState(emptyCosts);
   const [viewing, setViewing] = useState(null); // a saved costing revision, read-only
   const [dirty, setDirty] = useState(false);
@@ -107,52 +118,60 @@ export default function CompositionCosting() {
 
   useEffect(() => { if (state === 'ready') loadOpenings(); }, [state, loadOpenings]);
 
-  const clearBatch = () => { loadSeq.current += 1; setOpeningId(null); setBatch(null); setRates({}); setCosts(emptyCosts()); setViewing(null); setDirty(false); };
+  const resetWork = () => { setWork({ lines: [], removed: [], notCarried: [] }); setReason(''); setDialog(null); setCosts(emptyCosts()); setViewing(null); setDirty(false); };
+  const clearBatch = () => { loadSeq.current += 1; setOpeningId(null); setBatch(null); resetWork(); };
+  const mayDiscard = () => !dirty || window.confirm('Discard the unsaved costing changes?');
 
-  const setFilter = (patch) => { setFilters((f) => ({ ...f, ...patch })); setNotice(null); clearBatch(); };
+  const setFilter = (patch) => { if (!mayDiscard()) return; setFilters((f) => ({ ...f, ...patch })); setNotice(null); clearBatch(); };
   const chooseCustomer = (text) => setFilter({ customerText: text, customerId: customerByLabel.get(text) || '' });
+
+  // Price Master quotes for one material, on or before the production date.
+  const priceQuery = (materialId, date) => supabase.from('raw_material_price_entries').select('*').eq('raw_material_id', materialId)
+    .lte('entry_date', date).order('entry_date', { ascending: false }).order('created_at', { ascending: false }).limit(100);
 
   const openBatch = useCallback(async (id, { keepNotice = false } = {}) => {
     const seq = ++loadSeq.current;
-    setOpeningId(id); setBatch({ status: 'loading' }); setRates({}); setCosts(emptyCosts()); setViewing(null); setDirty(false);
+    setOpeningId(id); setBatch({ status: 'loading' }); resetWork();
     if (!keepNotice) setNotice(null);
     requestId.current = null;
     try {
       const opening = must(await supabase.from('composition_openings')
         .select('*, composition_opening_ingredients(*)').eq('id', id).single());
-      const lines = [...(opening.composition_opening_ingredients || [])].sort((a, b) => a.line_no - b.line_no);
-      const materialIds = [...new Set(lines.map((l) => l.raw_material_id))];
-      const [history, audit, prices, units, priceTypes, brokers] = await Promise.all([
-        supabase.from('composition_costings').select('*, composition_costing_ingredients(*)').eq('opening_id', id).order('revision_no', { ascending: false }),
+      const openingRows = [...(opening.composition_opening_ingredients || [])].sort((a, b) => a.line_no - b.line_no);
+      const history = await supabase.from('composition_costings').select('*, composition_costing_ingredients(*)').eq('opening_id', id).order('revision_no', { ascending: false });
+      const saved = must(history) || [];
+      const latest = saved[0];
+      const next = buildWorkingLines(openingRows, latest);
+      const materialIds = [...new Set(next.lines.map((l) => l.materialId))];
+      const [adjustments, materials, audit, prices, units, priceTypes, brokers] = await Promise.all([
+        supabase.from('composition_costing_audit').select('id, revision_no, action, original, old_value, new_value, reason, actor_name, at').eq('opening_id', id).order('id', { ascending: false }),
+        supabase.from('raw_materials').select('id, name_en, code, active').order('name_en').limit(1000),
         supabase.from('composition_opening_audit').select('revision, action, reason, actor_name, at, old_value, new_value').eq('opening_id', id).order('at', { ascending: false }),
         // Per material, so one heavily quoted material cannot push another's quotes out.
-        Promise.all(materialIds.map((m) => supabase.from('raw_material_price_entries').select('*').eq('raw_material_id', m)
-          .lte('entry_date', opening.production_date).order('entry_date', { ascending: false }).order('created_at', { ascending: false }).limit(100)))
+        Promise.all(materialIds.map((m) => priceQuery(m, opening.production_date)))
           .then((results) => ({ data: results.flatMap((r) => r.data || []), error: results.find((r) => r.error)?.error || null })),
         supabase.from('rm_units').select('id, unit_name'),
         supabase.from('rm_price_types').select('id, type_name'),
         supabase.from('brokers').select('id, broker_name'),
       ]);
-      const saved = must(history) || [];
+      // Without proposal 271 the page works as before: rates only.
+      const canAdjust = !isNotInstalled(adjustments.error);
       // A price lookup failure only removes suggestions; rates can still be typed.
       const lookups = {
         units: Object.fromEntries((units.data || []).map((u) => [u.id, u.unit_name])),
         priceTypes: Object.fromEntries((priceTypes.data || []).map((p) => [p.id, p.type_name])),
         brokers: Object.fromEntries((brokers.data || []).map((b) => [b.id, b.broker_name])),
       };
-      const next = {};
-      const latest = saved[0];
-      for (const line of lines) {
-        const suggestion = suggestRate(prices.data || [], line.raw_material_id, opening.production_date, lookups);
-        const before = latest?.composition_costing_ingredients.find((c) => c.opening_ingredient_id === line.id && c.raw_material_id === line.raw_material_id);
-        // A saved rate is reused as it was; the price master never changes it.
-        next[line.id] = before
-          ? { value: String(Number(before.rate_per_kg)), suggestion, saved: before }
-          : { value: '', suggestion };
-      }
+      // A saved rate is reused as it was; the price master only suggests.
+      next.lines = next.lines.map((l) => ({ ...l, suggestion: suggestRate(prices.data || [], l.materialId, opening.production_date, lookups) }));
       if (seq !== loadSeq.current) return;
-      setBatch({ status: 'ready', opening, lines, history: saved, audit: must(audit) || [], priceError: prices.error?.message || null });
-      setRates(next);
+      setBatch({
+        status: 'ready', opening, openingRows, history: saved, audit: must(audit) || [], lookups, canAdjust,
+        adjustments: canAdjust ? must(adjustments) || [] : [],
+        materials: (must(materials) || []).filter((m) => m.active !== false),
+        priceError: prices.error?.message || null,
+      });
+      setWork(canAdjust ? next : { ...next, notCarried: [] });
       if (latest) setCosts(Object.fromEntries(COST_FIELDS.map((f) => [f.key, String(Number(latest[f.column]))])));
     } catch (e) {
       if (seq === loadSeq.current) setBatch({ status: 'error', message: e?.message || String(e) });
@@ -163,17 +182,14 @@ export default function CompositionCosting() {
   const lines = useMemo(() => {
     if (viewing) {
       return [...viewing.composition_costing_ingredients].sort((a, b) => a.line_no - b.line_no).map((c) => ({
-        id: c.id, name: c.raw_material_name, bags: c.bags, bagWeightKg: Number(c.bag_weight_kg), quantityKg: Number(c.quantity_kg),
-        rate: String(Number(c.rate_per_kg)), amount: Number(c.amount),
+        ...savedLine(c), id: c.id,
         source: c.rate_source === 'Price Master' ? `Price Master ${showDate(c.rate_effective_date)} · ${c.rate_source_note || ''}` : 'Manual',
       }));
     }
-    if (!ready) return [];
-    return batch.lines.map((l) => ({
-      id: l.id, name: l.raw_material_name, bags: l.bags, bagWeightKg: Number(l.bag_weight_kg), quantityKg: Number(l.total_kg),
-      rate: rates[l.id]?.value ?? '', suggestion: rates[l.id]?.suggestion,
-    }));
-  }, [viewing, ready, batch, rates]);
+    return work.lines.map((l) => ({ ...l, id: l.key }));
+  }, [viewing, work]);
+  const totalBags = lines.reduce((sum, l) => sum + (Number(l.bags) || 0), 0);
+  const removedLines = viewing ? (viewing.removed_lines || []).map((r) => openingLine({ ...r, id: r.opening_ingredient_id })) : work.removed;
 
   const shownCosts = viewing ? Object.fromEntries(COST_FIELDS.map((f) => [f.key, String(Number(viewing[f.column]))])) : costs;
   const totals = useMemo(() => computeCosting(lines, shownCosts), [lines, shownCosts]);
@@ -181,11 +197,47 @@ export default function CompositionCosting() {
   const submitted = ready && batch.opening.status === 'Submitted';
   const latest = ready ? batch.history[0] : null;
   const openingChanged = latest && latest.opening_revision !== batch.opening.revision;
-  const canSave = submitted && !viewing && totals.costPerKg !== null && !saving && (dirty || !latest || openingChanged);
+  const editable = ready && submitted && !viewing && batch.canAdjust;
+  // Compared with what the database compares with: the last revision, else the opening.
+  const reasonNeeded = editable && needsReason(work.lines, latest ? latest.composition_costing_ingredients.map(savedLine) : batch.openingRows.map(openingLine));
+  const canSave = submitted && !viewing && totals.costPerKg !== null && !saving && (dirty || !latest || openingChanged)
+    && (!reasonNeeded || reason.trim() !== '');
   const suggestions = ready && !viewing ? lines.filter((l) => l.suggestion && String(l.rate) !== String(l.suggestion.ratePerKg)) : [];
 
   const edit = (fn) => { fn(); setDirty(true); setNotice(null); requestId.current = null; };
-  const setRate = (id, value) => edit(() => setRates((r) => ({ ...r, [id]: { ...r[id], value } })));
+  const setRate = (id, value) => edit(() => setWork((w) => ({ ...w, lines: w.lines.map((l) => (l.key === id ? { ...l, rate: value } : l)) })));
+
+  const loadSuggestion = async (materialId) => {
+    const { data } = await priceQuery(materialId, batch.opening.production_date);
+    return suggestRate(data || [], materialId, batch.opening.production_date, batch.lookups);
+  };
+  const addLine = () => setDialog({
+    type: 'edit',
+    line: { key: crypto.randomUUID(), openingIngredientId: null, materialId: '', name: '', bags: '', bagWeightKg: '', quantityKg: '', rate: '', remarks: '', original: null },
+  });
+  const applyLine = (next) => edit(() => {
+    setWork((w) => ({
+      ...w,
+      lines: w.lines.some((l) => l.key === next.key) ? w.lines.map((l) => (l.key === next.key ? next : l)) : [...w.lines, next],
+    }));
+    setDialog(null);
+  });
+  const deleteLine = (line) => edit(() => {
+    setWork((w) => ({
+      ...w,
+      lines: w.lines.filter((l) => l.key !== line.key),
+      removed: line.openingIngredientId ? [...w.removed, openingLine(batch.openingRows.find((r) => r.id === line.openingIngredientId))] : w.removed,
+    }));
+    setDialog(null);
+  });
+  const restoreLine = (removed) => edit(() => {
+    const order = new Map(batch.openingRows.map((r, i) => [r.id, i]));
+    setWork((w) => ({
+      ...w,
+      lines: [...w.lines, removed].sort((a, b) => (order.get(a.openingIngredientId) ?? Infinity) - (order.get(b.openingIngredientId) ?? Infinity)),
+      removed: w.removed.filter((r) => r.key !== removed.key),
+    }));
+  });
 
   const save = async () => {
     if (!canSave) return;
@@ -194,13 +246,17 @@ export default function CompositionCosting() {
     // The same id is re-sent if the reply was lost, so one click can never create two revisions.
     if (!requestId.current) requestId.current = crypto.randomUUID();
     try {
-      must(await supabase.rpc('co_save_costing', {
-        p_request_id: requestId.current,
-        p_opening_id: batch.opening.id,
-        p_opening_revision: batch.opening.revision,
-        p_rates: buildRatePayload(batch.lines, rates),
-        p_costs: Object.fromEntries(COST_FIELDS.map((f) => [f.key, String(costs[f.key] || '0').trim()])),
-      }));
+      const target = { p_request_id: requestId.current, p_opening_id: batch.opening.id, p_opening_revision: batch.opening.revision };
+      const p_costs = Object.fromEntries(COST_FIELDS.map((f) => [f.key, String(costs[f.key] || '0').trim()]));
+      must(await (batch.canAdjust
+        ? supabase.rpc('co_save_costing_lines', {
+          ...target, p_base_revision_no: latest?.revision_no || 0, p_lines: buildLinePayload(work.lines), p_costs,
+          p_reason: reason.trim() || null,
+        })
+        : supabase.rpc('co_save_costing', {
+          ...target, p_costs,
+          p_rates: buildRatePayload(batch.openingRows, Object.fromEntries(work.lines.map((l) => [l.key, { value: l.rate, suggestion: l.suggestion }]))),
+        })));
       setNotice({ kind: 'success', text: 'Costing saved as a new revision.' });
       await openBatch(batch.opening.id, { keepNotice: true });
       loadOpenings(); // the costing status column changed
@@ -209,6 +265,11 @@ export default function CompositionCosting() {
     } finally {
       setSaving(false);
     }
+  };
+
+  const flags = (l) => {
+    const kind = lineAdjustment(l);
+    return [kind === 'Added' && 'Added', kind === 'Edited' && 'Adjusted', !lineError(l) && isManualQuantity(l) && 'Manual qty'].filter(Boolean);
   };
 
   const report = () => {
@@ -222,8 +283,12 @@ export default function CompositionCosting() {
       brandName: header.brand_name,
       meshTypeName: header.mesh_type_name,
       grade: GRADE_NAMES[header.molasses_grade] || header.molasses_grade,
-      totalBags: header.total_bags,
-      lines: lines.map((l, i) => ({ ...l, amount: totals.rows[i].amount })),
+      totalBags,
+      lines: lines.map((l, i) => ({
+        ...l, amount: totals.rows[i].amount,
+        name: [l.name, flags(l).length ? `(${flags(l).join(', ')})` : ''].filter(Boolean).join(' '),
+      })),
+      removed: removedLines.map((l) => `${l.name} ${formatQty(l.quantityKg)} kg`),
       costs: shownCosts,
       totals,
     });
@@ -270,7 +335,7 @@ export default function CompositionCosting() {
     ['Customer', header.customer_name], ['Brand', header.brand_name || '—'], ['Mesh / type', header.mesh_type_name || '—'],
     ...(header.molasses_grade ? [['Molasses grade', GRADE_NAMES[header.molasses_grade] || header.molasses_grade]] : []),
     ['Production date', showDate(header.production_date)], ['Batch', header.batch_ref],
-    ['Supervisor', header.supervisor_name], ['Ingredients', lines.length], ['Total bags', header.total_bags],
+    ['Supervisor', header.supervisor_name], ['Ingredients', lines.length], ['Total bags', totalBags],
     ['Total quantity', `${formatQty(totals.totalKg)} kg`],
   ];
   const money = header && [
@@ -342,7 +407,7 @@ export default function CompositionCosting() {
       <div className="glass-panel" style={panel}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <h2 style={h2}>2. Production records{openings?.length ? ` (${openings.length})` : ''}</h2>
-          <button className="btn btn-secondary" onClick={() => { clearBatch(); loadOpenings(); }}><RefreshCw size={14} /> Refresh</button>
+          <button className="btn btn-secondary" onClick={() => { if (!mayDiscard()) return; clearBatch(); loadOpenings(); }}><RefreshCw size={14} /> Refresh</button>
         </div>
         {openings === null ? <p className="text-secondary">Loading…</p> : openings.length === 0 ? (
           <p className="text-secondary">No composition openings match.</p>
@@ -366,7 +431,7 @@ export default function CompositionCosting() {
                     <td style={td}>{costingStatus(o)}</td>
                     <td style={td}>
                       {o.status === 'Submitted'
-                        ? <button className="btn btn-secondary" onClick={() => openBatch(o.id)}>Select</button>
+                        ? <button className="btn btn-secondary" onClick={() => { if (mayDiscard()) openBatch(o.id); }}>Select</button>
                         : <span className="text-secondary">Not submitted yet</span>}
                     </td>
                   </tr>
@@ -404,24 +469,41 @@ export default function CompositionCosting() {
             <div className="glass-panel" style={{ ...panel, flex: '3 1 560px', minWidth: 0 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <h2 style={h2}>3. Raw material cost</h2>
-                {suggestions.length > 0 && (
-                  <button className="btn btn-secondary" onClick={() => suggestions.forEach((l) => setRate(l.id, String(l.suggestion.ratePerKg)))}>
-                    Use all suggested rates
-                  </button>
-                )}
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {suggestions.length > 0 && (
+                    <button className="btn btn-secondary" onClick={() => suggestions.forEach((l) => setRate(l.id, String(l.suggestion.ratePerKg)))}>
+                      Use all suggested rates
+                    </button>
+                  )}
+                  {editable && <button className="btn btn-primary" onClick={addLine}><Plus size={15} /> Add Raw Material</button>}
+                </div>
               </div>
+              {ready && !batch.canAdjust && <p className="text-secondary">Adding, editing and deleting raw materials needs proposal 271 in Supabase.</p>}
+              {!viewing && work.notCarried.length > 0 && (
+                <p style={{ color: 'var(--warning, #B54708)', fontWeight: 600 }}>
+                  The opening was corrected after your adjustment of {work.notCarried.join(', ')}. The corrected quantity is shown; adjust it again if needed.
+                </p>
+              )}
               {batch.priceError && <p className="text-secondary">Suggested rates are unavailable: {batch.priceError}</p>}
               <div style={{ overflowX: 'auto' }}>
                 <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                  <thead><tr>{['Raw Material', 'Bags', 'Bag Weight', 'Quantity (kg)', 'Rate/kg', 'Amount'].map((h) => <th key={h} style={th}>{h}</th>)}</tr></thead>
+                  <thead><tr>{['Raw Material', 'Bags', 'Bag Weight', 'Opened (kg)', 'Costing Qty (kg)', 'Rate/kg', 'Amount', ...(editable ? ['Actions'] : [])].map((h, i) => <th key={h} style={i ? lth : { ...lth, ...pinned }}>{h}</th>)}</tr></thead>
                   <tbody>
                     {lines.map((l, i) => (
                       <tr key={l.id}>
-                        <td style={td}>{l.name}</td>
-                        <td style={num}>{l.bags}</td>
-                        <td style={num}>{formatQty(l.bagWeightKg)}</td>
-                        <td style={num}>{formatQty(l.quantityKg)}</td>
-                        <td style={{ ...td, minWidth: 190 }}>
+                        <td style={{ ...ltd, ...pinned }}>
+                          {l.name}
+                          {flags(l).map((f) => <span key={f} style={{ marginLeft: 6, fontSize: '0.7rem', fontWeight: 700, color: 'var(--warning, #B54708)' }}>{f}</span>)}
+                          {l.original && lineAdjustment(l) === 'Edited' && (
+                            <div className="text-secondary" style={{ fontSize: '0.74rem' }}>Opened: {l.original.name} {l.original.bags} × {formatQty(l.original.bagWeightKg)} kg</div>
+                          )}
+                          {l.remarks && <div className="text-secondary" style={{ fontSize: '0.74rem' }}>{l.remarks}</div>}
+                        </td>
+                        <td style={lnum}>{l.bags}</td>
+                        <td style={lnum}>{formatQty(l.bagWeightKg)}</td>
+                        <td style={lnum}>{l.original ? formatQty(l.original.quantityKg) : '—'}</td>
+                        <td style={lnum}>{formatQty(l.quantityKg)}</td>
+                        <td style={{ ...ltd, minWidth: 132 }}>
                           {viewing ? <div style={{ textAlign: 'right' }}>{l.rate}</div> : (
                             <input style={{ ...field, textAlign: 'right', borderColor: totals.rows[i].invalid ? 'var(--danger, #D92D20)' : 'var(--border)' }}
                               inputMode="decimal" aria-label={`Rate per kg for ${l.name}`} value={l.rate} onChange={(e) => setRate(l.id, e.target.value)} />
@@ -438,20 +520,50 @@ export default function CompositionCosting() {
                             ) : 'No price on or before the production date. Enter manually.'}
                           </div>
                         </td>
-                        <td style={num}>{formatRupee(totals.rows[i].amount)}</td>
+                        <td style={lnum}>{formatRupee(totals.rows[i].amount)}</td>
+                        {editable && (
+                          <td style={{ ...ltd, whiteSpace: 'nowrap' }}>
+                            <button type="button" className="btn btn-secondary" style={{ padding: '0.35rem' }} title="Edit" aria-label={`Edit ${l.name}`}
+                              onClick={() => setDialog({ type: 'edit', line: l })}><Pencil size={15} /></button>{' '}
+                            <button type="button" className="btn btn-secondary" style={{ padding: '0.35rem', color: 'var(--danger, #D92D20)' }} title="Delete" aria-label={`Delete ${l.name}`}
+                              onClick={() => setDialog({ type: 'delete', line: l })}><Trash2 size={15} /></button>
+                          </td>
+                        )}
                       </tr>
                     ))}
                     <tr style={{ fontWeight: 700 }}>
-                      <td style={td}>Total</td>
-                      <td style={num}>{header.total_bags}</td>
-                      <td style={td} />
-                      <td style={num}>{formatQty(totals.totalKg)}</td>
-                      <td style={td} />
-                      <td style={num}>{formatRupee(totals.rawMaterialCost)}</td>
+                      <td style={{ ...ltd, ...pinned }}>Total</td>
+                      <td style={lnum}>{totalBags}</td>
+                      <td style={ltd} />
+                      <td style={ltd} />
+                      <td style={lnum}>{formatQty(totals.totalKg)}</td>
+                      <td style={ltd} />
+                      <td style={lnum}>{formatRupee(totals.rawMaterialCost)}</td>
+                      {editable && <td style={ltd} />}
                     </tr>
                   </tbody>
                 </table>
               </div>
+
+              {removedLines.length > 0 && (
+                <div style={{ marginTop: '0.75rem', fontSize: '0.84rem' }}>
+                  <strong>Removed from this costing</strong> (still on the supervisor&apos;s record):
+                  {removedLines.map((r) => (
+                    <div key={r.key} style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 4 }}>
+                      <span>{r.name}: {r.bags} × {formatQty(r.bagWeightKg)} = {formatQty(r.quantityKg)} kg</span>
+                      {editable && <button type="button" className="btn btn-secondary" style={{ padding: '0.15rem 0.5rem' }} onClick={() => restoreLine(r)}>Restore</button>}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {reasonNeeded && (
+                <label style={{ display: 'block', marginTop: '0.9rem', fontSize: '0.8rem' }}>
+                  Reason for changing the raw materials (required)
+                  <input style={field} aria-label="Reason" maxLength={500} value={reason}
+                    onChange={(e) => { setReason(e.target.value); requestId.current = null; }} />
+                </label>
+              )}
+              {viewing?.adjustment_reason && <p className="text-secondary" style={{ marginTop: 8, fontSize: '0.84rem' }}>Reason: {viewing.adjustment_reason}</p>}
 
               <button type="button" onClick={() => setShowCosts((v) => !v)} aria-expanded={showCosts}
                 style={{ ...h2, display: 'flex', alignItems: 'center', gap: 6, marginTop: '1.25rem', border: 0, background: 'none', color: 'inherit', cursor: 'pointer', padding: 0 }}>
@@ -524,6 +636,33 @@ export default function CompositionCosting() {
             )}
           </div>
 
+          {batch.canAdjust && (
+            <details className="glass-panel" style={panel}>
+              <summary style={{ cursor: 'pointer', fontWeight: 600 }}>Costing adjustments ({batch.adjustments.length})</summary>
+              {batch.adjustments.length === 0 ? <p className="text-secondary" style={{ marginTop: 8 }}>No raw material has been added, edited or deleted.</p> : (
+                <div style={{ overflowX: 'auto' }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 8 }}>
+                    <thead><tr>{['Revision', 'Action', 'Opened by supervisor', 'Previous', 'Updated', 'By', 'When', 'Reason'].map((h) => <th key={h} style={th}>{h}</th>)}</tr></thead>
+                    <tbody>
+                      {batch.adjustments.map((a) => (
+                        <tr key={a.id}>
+                          <td style={td}>{a.revision_no}</td>
+                          <td style={{ ...td, fontWeight: 600 }}>{a.action}</td>
+                          <td style={td}>{lineText(a.original)}</td>
+                          <td style={td}>{lineText(a.old_value)}</td>
+                          <td style={td}>{lineText(a.new_value)}</td>
+                          <td style={td}>{a.actor_name}</td>
+                          <td style={td}>{showStamp(a.at)}</td>
+                          <td style={td}>{a.reason || '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </details>
+          )}
+
           <details className="glass-panel" style={panel}>
             <summary style={{ cursor: 'pointer', fontWeight: 600 }}>Opening record history ({batch.audit.length})</summary>
             {batch.audit.map((a) => (
@@ -542,8 +681,22 @@ export default function CompositionCosting() {
       )}
 
       {brands && <CompositionBrands brands={brands} onChanged={loadBrands} />}
+
+      {editable && dialog?.type === 'edit' && (
+        <EditLineDialog line={dialog.line} materials={batch.materials} loadSuggestion={loadSuggestion} onCancel={() => setDialog(null)} onSave={applyLine} />
+      )}
+      {editable && dialog?.type === 'delete' && (
+        <DeleteLineDialog name={dialog.line.name} onCancel={() => setDialog(null)} onConfirm={() => deleteLine(dialog.line)} />
+      )}
     </div>
   );
+}
+
+// One side of a costing adjustment: material, bags × weight, quantity, rate and amount.
+function lineText(v) {
+  if (!v) return '—';
+  return [`${v.raw_material_name}: ${v.bags} × ${formatQty(v.bag_weight_kg)} = ${formatQty(v.quantity_kg)} kg`,
+    v.rate_per_kg === undefined ? null : `${formatRupee(v.rate_per_kg)}/kg = ${formatRupee(v.amount)}`].filter(Boolean).join(' · ');
 }
 
 function AuditValue({ label, value }) {
