@@ -66,6 +66,7 @@ import {
   CalendarCheck,
   HardHat,
   Smartphone,
+  FlaskConical,
 } from 'lucide-react';
 
 // ─────────────────────────────────────────────────────────────
@@ -397,6 +398,15 @@ export const NAV_SECTIONS = [
     collapsible: true,
     dividerBefore: false,
     items: [
+      {
+        id: 'composition-costing',
+        label: 'Composition Costing',
+        href: '/composition-costing',
+        icon: FlaskConical,
+        badgeSource: null,
+        permissionKey: 'admin',
+        pinEligible: true,
+      },
       {
         id: 'dispatches',
         label: 'Dispatch Dashboard',

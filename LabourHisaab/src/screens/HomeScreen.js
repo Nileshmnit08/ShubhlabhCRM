@@ -31,7 +31,9 @@ import {
   Scissors,
   Package,
   Edit2,
+  Menu,
 } from 'lucide-react-native';
+import SideMenu from '../components/SideMenu';
 import theme from '../constants/theme';
 import { DEFAULT_WORK_RATES } from '../constants/initialData';
 import { useLabourHisaab } from '../context/LabourHisaabContext';
@@ -56,6 +58,7 @@ export default function HomeScreen({ navigation }) {
   } = useLabourHisaab();
 
   const insets = useSafeAreaInsets();
+  const [menuOpen, setMenuOpen] = useState(false);
   const statusBarHeight = Platform.OS === 'android'
     ? Math.max(StatusBar.currentHeight || 0, insets.top)
     : insets.top;
@@ -114,10 +117,19 @@ export default function HomeScreen({ navigation }) {
   return (
     <View style={styles.container}>
       <StatusBar barStyle="light-content" backgroundColor="#F57C00" translucent={true} />
+      <SideMenu visible={menuOpen} onClose={() => setMenuOpen(false)} navigation={navigation} />
 
       {/* 1. ORANGE BRAND HEADER */}
       <View style={[styles.header, { paddingTop: statusBarHeight + 10 }]}>
         <View style={styles.headerBrandRow}>
+          <TouchableOpacity
+            onPress={() => setMenuOpen(true)}
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            accessibilityRole="button"
+            accessibilityLabel="मेनू खोलें"
+          >
+            <Menu size={26} color="#FFFFFF" />
+          </TouchableOpacity>
           {/* Wheat Stalk in Circular Badge */}
           <View style={styles.wheatBadge}>
             <Text style={styles.wheatEmoji}>🌾</Text>

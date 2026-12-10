@@ -1,0 +1,486 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FlaskConical, RefreshCw, AlertCircle, PlugZap, Save, Printer, FileDown, History, ChevronDown, ChevronRight } from 'lucide-react';
+import { supabase } from '../lib/supabase';
+import { COST_FIELDS, computeCosting, suggestRate, buildRatePayload, formatRupee, formatQty, isNotInstalled } from '../lib/compositionCosting';
+import { buildCostingPdf } from '../lib/compositionReport';
+
+/**
+ * SL-COMPOSITION-OPENING-COSTING-02: manufacturing cost of one composition batch (admin only).
+ *
+ * Ingredients and quantities are read from the opening saved by LabourHisaab and cannot be
+ * edited here. The only write is co_save_costing, which recomputes every amount in the database.
+ */
+
+const th = { padding: '0.55rem 0.7rem', textAlign: 'left', fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)', borderBottom: '1px solid var(--border)', whiteSpace: 'nowrap' };
+const td = { padding: '0.55rem 0.7rem', fontSize: '0.88rem', borderBottom: '1px solid var(--border)', verticalAlign: 'top' };
+const num = { ...td, textAlign: 'right', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' };
+const field = { width: '100%', padding: '0.5rem 0.65rem', border: '1px solid var(--border)', borderRadius: 8, background: 'var(--bg-surface)', color: 'var(--text-primary)' };
+const panel = { padding: '1.1rem', marginBottom: '1rem' };
+const h2 = { fontSize: '1.05rem', fontWeight: 600, marginBottom: '0.75rem' };
+
+const emptyCosts = () => Object.fromEntries(COST_FIELDS.map((f) => [f.key, '0']));
+const showDate = (ymd) => (ymd ? ymd.split('-').reverse().join('-') : '—');
+const showStamp = (iso) => (iso ? new Date(iso).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' }) : '—');
+const must = ({ data, error }) => { if (error) throw error; return data; };
+
+export default function CompositionCosting() {
+  const [state, setState] = useState('loading'); // loading | ready | not_installed | error
+  const [errorText, setErrorText] = useState('');
+  const [openings, setOpenings] = useState([]);
+  const [customerText, setCustomerText] = useState('');
+  const [customerId, setCustomerId] = useState('');
+  const [customers, setCustomers] = useState([]);
+  const [openingId, setOpeningId] = useState(null);
+  const [batch, setBatch] = useState(null); // { status, opening, history, audit, prices, lookups }
+  const [rates, setRates] = useState({}); // opening ingredient id → { value, suggestion }
+  const [costs, setCosts] = useState(emptyCosts);
+  const [viewing, setViewing] = useState(null); // a saved costing revision, read-only
+  const [dirty, setDirty] = useState(false);
+  const [showCosts, setShowCosts] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState(null);
+  const requestId = useRef(null);
+  const loadSeq = useRef(0);
+
+  const loadCustomers = useCallback(async () => {
+    setState('loading');
+    try {
+      // The API returns at most 1,000 rows per request.
+      const list = [];
+      for (let from = 0; ; from += 1000) {
+        const rows = must(await supabase.from('crm_parties').select('id, display_name, city').order('display_name').order('id').range(from, from + 999)) || [];
+        list.push(...rows);
+        if (rows.length < 1000) break;
+      }      must(await supabase.from('composition_openings').select('id').limit(1));
+      setCustomers(list);
+      setState('ready');
+    } catch (e) {
+      if (isNotInstalled(e)) setState('not_installed');
+      else { setErrorText(e?.message || 'Unknown error'); setState('error'); }
+    }
+  }, []);
+
+  useEffect(() => { loadCustomers(); }, [loadCustomers]);
+
+  const customerLabel = (c) => (c.city ? `${c.display_name} — ${c.city}` : c.display_name);
+  const customerByLabel = useMemo(() => new Map(customers.map((c) => [customerLabel(c), c.id])), [customers]);
+
+  const loadOpenings = useCallback(async (id) => {
+    const seq = ++loadSeq.current;
+    setOpenings(null);
+    try {
+      const rows = must(await supabase.from('composition_openings').select('*').eq('customer_id', id)
+        .neq('status', 'Discarded').order('production_date', { ascending: false }).order('created_at', { ascending: false }));
+      if (seq === loadSeq.current) setOpenings(rows || []);
+    } catch (e) {
+      if (seq === loadSeq.current) { setOpenings([]); setNotice({ kind: 'error', text: `Could not load production records: ${e.message}` }); }
+    }
+  }, []);
+
+  const clearBatch = () => { setOpeningId(null); setBatch(null); setRates({}); setCosts(emptyCosts()); setViewing(null); setDirty(false); };
+
+  const chooseCustomer = (text) => {
+    setCustomerText(text);
+    const id = customerByLabel.get(text) || '';
+    if (id === customerId) return;
+    setCustomerId(id);
+    setNotice(null);
+    clearBatch();
+    if (id) loadOpenings(id);
+  };
+
+  const openBatch = useCallback(async (id, { keepNotice = false } = {}) => {
+    const seq = ++loadSeq.current;
+    setOpeningId(id); setBatch({ status: 'loading' }); setRates({}); setCosts(emptyCosts()); setViewing(null); setDirty(false);
+    if (!keepNotice) setNotice(null);
+    requestId.current = null;
+    try {
+      const opening = must(await supabase.from('composition_openings')
+        .select('*, composition_opening_ingredients(*)').eq('id', id).single());
+      const lines = [...(opening.composition_opening_ingredients || [])].sort((a, b) => a.line_no - b.line_no);
+      const materialIds = [...new Set(lines.map((l) => l.raw_material_id))];
+      const [history, audit, prices, units, priceTypes, brokers] = await Promise.all([
+        supabase.from('composition_costings').select('*, composition_costing_ingredients(*)').eq('opening_id', id).order('revision_no', { ascending: false }),
+        supabase.from('composition_opening_audit').select('revision, action, reason, actor_name, at, old_value, new_value').eq('opening_id', id).order('at', { ascending: false }),
+        // Per material, so one heavily quoted material cannot push another's quotes out.
+        Promise.all(materialIds.map((m) => supabase.from('raw_material_price_entries').select('*').eq('raw_material_id', m)
+          .lte('entry_date', opening.production_date).order('entry_date', { ascending: false }).order('created_at', { ascending: false }).limit(100)))
+          .then((results) => ({ data: results.flatMap((r) => r.data || []), error: results.find((r) => r.error)?.error || null })),
+        supabase.from('rm_units').select('id, unit_name'),
+        supabase.from('rm_price_types').select('id, type_name'),
+        supabase.from('brokers').select('id, broker_name'),
+      ]);
+      const saved = must(history) || [];
+      // A price lookup failure only removes suggestions; rates can still be typed.
+      const lookups = {
+        units: Object.fromEntries((units.data || []).map((u) => [u.id, u.unit_name])),
+        priceTypes: Object.fromEntries((priceTypes.data || []).map((p) => [p.id, p.type_name])),
+        brokers: Object.fromEntries((brokers.data || []).map((b) => [b.id, b.broker_name])),
+      };
+      const next = {};
+      const latest = saved[0];
+      for (const line of lines) {
+        const suggestion = suggestRate(prices.data || [], line.raw_material_id, opening.production_date, lookups);
+        const before = latest?.composition_costing_ingredients.find((c) => c.opening_ingredient_id === line.id && c.raw_material_id === line.raw_material_id);
+        // A saved rate is reused as it was; the price master never changes it.
+        next[line.id] = before
+          ? { value: String(Number(before.rate_per_kg)), suggestion, saved: before }
+          : { value: '', suggestion };
+      }
+      if (seq !== loadSeq.current) return;
+      setBatch({ status: 'ready', opening, lines, history: saved, audit: must(audit) || [], priceError: prices.error?.message || null });
+      setRates(next);
+      if (latest) setCosts(Object.fromEntries(COST_FIELDS.map((f) => [f.key, String(Number(latest[f.column]))])));
+    } catch (e) {
+      if (seq === loadSeq.current) setBatch({ status: 'error', message: e?.message || String(e) });
+    }
+  }, []);
+
+  const ready = batch?.status === 'ready';
+  const lines = useMemo(() => {
+    if (viewing) {
+      return [...viewing.composition_costing_ingredients].sort((a, b) => a.line_no - b.line_no).map((c) => ({
+        id: c.id, name: c.raw_material_name, bags: c.bags, bagWeightKg: Number(c.bag_weight_kg), quantityKg: Number(c.quantity_kg),
+        rate: String(Number(c.rate_per_kg)), amount: Number(c.amount),
+        source: c.rate_source === 'Price Master' ? `Price Master ${showDate(c.rate_effective_date)} · ${c.rate_source_note || ''}` : 'Manual',
+      }));
+    }
+    if (!ready) return [];
+    return batch.lines.map((l) => ({
+      id: l.id, name: l.raw_material_name, bags: l.bags, bagWeightKg: Number(l.bag_weight_kg), quantityKg: Number(l.total_kg),
+      rate: rates[l.id]?.value ?? '', suggestion: rates[l.id]?.suggestion,
+    }));
+  }, [viewing, ready, batch, rates]);
+
+  const shownCosts = viewing ? Object.fromEntries(COST_FIELDS.map((f) => [f.key, String(Number(viewing[f.column]))])) : costs;
+  const totals = useMemo(() => computeCosting(lines, shownCosts), [lines, shownCosts]);
+  const header = viewing || (ready ? batch.opening : null);
+  const submitted = ready && batch.opening.status === 'Submitted';
+  const latest = ready ? batch.history[0] : null;
+  const openingChanged = latest && latest.opening_revision !== batch.opening.revision;
+  const canSave = submitted && !viewing && totals.costPerKg !== null && !saving && (dirty || !latest || openingChanged);
+  const suggestions = ready && !viewing ? lines.filter((l) => l.suggestion && String(l.rate) !== String(l.suggestion.ratePerKg)) : [];
+
+  const edit = (fn) => { fn(); setDirty(true); setNotice(null); requestId.current = null; };
+  const setRate = (id, value) => edit(() => setRates((r) => ({ ...r, [id]: { ...r[id], value } })));
+
+  const save = async () => {
+    if (!canSave) return;
+    setSaving(true);
+    setNotice(null);
+    // The same id is re-sent if the reply was lost, so one click can never create two revisions.
+    if (!requestId.current) requestId.current = crypto.randomUUID();
+    try {
+      must(await supabase.rpc('co_save_costing', {
+        p_request_id: requestId.current,
+        p_opening_id: batch.opening.id,
+        p_opening_revision: batch.opening.revision,
+        p_rates: buildRatePayload(batch.lines, rates),
+        p_costs: Object.fromEntries(COST_FIELDS.map((f) => [f.key, String(costs[f.key] || '0').trim()])),
+      }));
+      setNotice({ kind: 'success', text: 'Costing saved as a new revision.' });
+      await openBatch(batch.opening.id, { keepNotice: true });
+    } catch (e) {
+      setNotice({ kind: 'error', text: `Not saved: ${e?.message || e}` });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const report = () => {
+    const saved = viewing || (!dirty && !openingChanged ? latest : null);
+    return buildCostingPdf({
+      savedLabel: saved ? `Saved revision ${saved.revision_no} · ${saved.created_by_name} · ${showStamp(saved.created_at)}` : 'UNSAVED WORKING COPY',
+      customerName: header.customer_name,
+      productionDate: showDate(header.production_date),
+      batchRef: header.batch_ref,
+      supervisorName: header.supervisor_name,
+      totalBags: header.total_bags,
+      lines: lines.map((l, i) => ({ ...l, amount: totals.rows[i].amount })),
+      costs: shownCosts,
+      totals,
+    });
+  };
+  const exportPdf = () => report().save(`composition-costing-${header.batch_ref.replace(/[^\w-]+/g, '_')}-${header.production_date}.pdf`);
+  const print = () => {
+    const doc = report();
+    doc.autoPrint();
+    window.open(doc.output('bloburl'), '_blank');
+  };
+
+  const title = (
+    <div className="page-header" style={{ marginBottom: '1.25rem' }}>
+      <div>
+        <h1 style={{ fontSize: '1.75rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+          <FlaskConical size={26} /> Composition Costing
+        </h1>
+        <p className="text-secondary" style={{ fontSize: '0.95rem' }}>
+          Cost the material actually opened for a customer&apos;s batch, as recorded in the LabourHisaab app.
+        </p>
+      </div>
+    </div>
+  );
+
+  if (state !== 'ready') {
+    return (
+      <div className="animate-fade-in">
+        {title}
+        <div className="glass-panel" style={{ ...panel, textAlign: 'center', padding: '2.5rem' }}>
+          {state === 'loading' && <p><RefreshCw size={20} /> Loading…</p>}
+          {state === 'not_installed' && <p><PlugZap size={20} /> Composition tables are not installed yet. Apply proposal 267 in Supabase, then reload.</p>}
+          {state === 'error' && (
+            <>
+              <p className="text-danger"><AlertCircle size={20} /> {errorText}</p>
+              <button className="btn btn-secondary" style={{ marginTop: '1rem' }} onClick={loadCustomers}>Try again</button>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const summary = header && [
+    ['Customer', header.customer_name], ['Production date', showDate(header.production_date)], ['Batch', header.batch_ref],
+    ['Supervisor', header.supervisor_name], ['Ingredients', lines.length], ['Total bags', header.total_bags],
+    ['Total quantity', `${formatQty(totals.totalKg)} kg`],
+  ];
+  const money = header && [
+    ['Raw material cost', formatRupee(totals.rawMaterialCost)], ['Raw material cost / kg', formatRupee(totals.rawCostPerKg)],
+    ['Additional costs', formatRupee(totals.additionalCost)], ['Total manufacturing cost', formatRupee(totals.totalCost)],
+  ];
+
+  return (
+    <div className="animate-fade-in">
+      {title}
+
+      {notice && (
+        <div role="status" className="glass-panel" style={{ ...panel, color: notice.kind === 'error' ? 'var(--danger, #D92D20)' : 'var(--success, #168A45)', fontWeight: 600 }}>
+          {notice.text}
+        </div>
+      )}
+
+      <div className="glass-panel" style={panel}>
+        <h2 style={h2}>1. Customer</h2>
+        <input style={{ ...field, maxWidth: 480 }} list="composition-customers" value={customerText} placeholder="Type to search customers"
+          aria-label="Customer" onChange={(e) => chooseCustomer(e.target.value)} />
+        <datalist id="composition-customers">
+          {customers.map((c) => <option key={c.id} value={customerLabel(c)} />)}
+        </datalist>
+      </div>
+
+      {customerId && (
+        <div className="glass-panel" style={panel}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <h2 style={h2}>2. Production record</h2>
+            <button className="btn btn-secondary" onClick={() => { clearBatch(); loadOpenings(customerId); }}><RefreshCw size={14} /> Refresh</button>
+          </div>
+          {openings === null ? <p className="text-secondary">Loading…</p> : openings.length === 0 ? (
+            <p className="text-secondary">No composition openings recorded for this customer yet.</p>
+          ) : (
+            <div style={{ overflowX: 'auto' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                <thead><tr>{['Production date', 'Batch', 'Supervisor', 'Status', 'Ingredients', 'Total (kg)', ''].map((h) => <th key={h} style={th}>{h}</th>)}</tr></thead>
+                <tbody>
+                  {openings.map((o) => (
+                    <tr key={o.id} style={{ background: o.id === openingId ? 'rgba(22,138,69,0.08)' : undefined }}>
+                      <td style={td}>{showDate(o.production_date)}</td>
+                      <td style={td}>{o.batch_ref}</td>
+                      <td style={td}>{o.supervisor_name}</td>
+                      <td style={{ ...td, fontWeight: 600, color: o.status === 'Submitted' ? 'var(--success, #168A45)' : 'var(--warning, #B54708)' }}>{o.status}</td>
+                      <td style={num}>{o.ingredient_count}</td>
+                      <td style={num}>{formatQty(o.total_quantity_kg)}</td>
+                      <td style={td}>
+                        {o.status === 'Submitted'
+                          ? <button className="btn btn-secondary" onClick={() => openBatch(o.id)}>Select</button>
+                          : <span className="text-secondary">Not submitted yet</span>}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {batch?.status === 'loading' && <div className="glass-panel" style={panel}>Loading formulation…</div>}
+      {batch?.status === 'error' && (
+        <div className="glass-panel" style={panel}>
+          <p className="text-danger">{batch.message}</p>
+          <button className="btn btn-secondary" onClick={() => openBatch(openingId)}>Try again</button>
+        </div>
+      )}
+
+      {header && (
+        <>
+          {viewing && (
+            <div className="glass-panel" style={panel}>
+              Viewing saved revision {viewing.revision_no} (read-only).{' '}
+              <button className="btn btn-secondary" onClick={() => setViewing(null)}>Back to working copy</button>
+            </div>
+          )}
+          {!viewing && openingChanged && (
+            <div className="glass-panel" style={{ ...panel, color: 'var(--warning, #B54708)', fontWeight: 600 }}>
+              The opening record was corrected after revision {latest.revision_no}. The quantities below are the corrected ones; check the rates and save a new revision.
+            </div>
+          )}
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1rem', alignItems: 'flex-start' }}>
+            <div className="glass-panel" style={{ ...panel, flex: '3 1 560px', minWidth: 0 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <h2 style={h2}>3. Raw material cost</h2>
+                {suggestions.length > 0 && (
+                  <button className="btn btn-secondary" onClick={() => suggestions.forEach((l) => setRate(l.id, String(l.suggestion.ratePerKg)))}>
+                    Use all suggested rates
+                  </button>
+                )}
+              </div>
+              {batch.priceError && <p className="text-secondary">Suggested rates are unavailable: {batch.priceError}</p>}
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                  <thead><tr>{['Raw Material', 'Bags', 'Bag Weight', 'Quantity (kg)', 'Rate/kg', 'Amount'].map((h) => <th key={h} style={th}>{h}</th>)}</tr></thead>
+                  <tbody>
+                    {lines.map((l, i) => (
+                      <tr key={l.id}>
+                        <td style={td}>{l.name}</td>
+                        <td style={num}>{l.bags}</td>
+                        <td style={num}>{formatQty(l.bagWeightKg)}</td>
+                        <td style={num}>{formatQty(l.quantityKg)}</td>
+                        <td style={{ ...td, minWidth: 190 }}>
+                          {viewing ? <div style={{ textAlign: 'right' }}>{l.rate}</div> : (
+                            <input style={{ ...field, textAlign: 'right', borderColor: totals.rows[i].invalid ? 'var(--danger, #D92D20)' : 'var(--border)' }}
+                              inputMode="decimal" aria-label={`Rate per kg for ${l.name}`} value={l.rate} onChange={(e) => setRate(l.id, e.target.value)} />
+                          )}
+                          <div className="text-secondary" style={{ fontSize: '0.74rem', marginTop: 3 }}>
+                            {viewing ? l.source : l.suggestion ? (
+                              <>
+                                Suggested ₹{l.suggestion.ratePerKg} ({showDate(l.suggestion.effectiveDate)}) · {l.suggestion.note}{' '}
+                                {String(l.rate) !== String(l.suggestion.ratePerKg) && (
+                                  <button type="button" onClick={() => setRate(l.id, String(l.suggestion.ratePerKg))}
+                                    style={{ border: 0, background: 'none', color: 'var(--primary)', cursor: 'pointer', fontWeight: 700 }}>Use</button>
+                                )}
+                              </>
+                            ) : 'No price on or before the production date. Enter manually.'}
+                          </div>
+                        </td>
+                        <td style={num}>{formatRupee(totals.rows[i].amount)}</td>
+                      </tr>
+                    ))}
+                    <tr style={{ fontWeight: 700 }}>
+                      <td style={td}>Total</td>
+                      <td style={num}>{header.total_bags}</td>
+                      <td style={td} />
+                      <td style={num}>{formatQty(totals.totalKg)}</td>
+                      <td style={td} />
+                      <td style={num}>{formatRupee(totals.rawMaterialCost)}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <button type="button" onClick={() => setShowCosts((v) => !v)} aria-expanded={showCosts}
+                style={{ ...h2, display: 'flex', alignItems: 'center', gap: 6, marginTop: '1.25rem', border: 0, background: 'none', color: 'inherit', cursor: 'pointer', padding: 0 }}>
+                {showCosts ? <ChevronDown size={18} /> : <ChevronRight size={18} />} 4. Additional manufacturing costs
+              </button>
+              {showCosts && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '0.75rem' }}>
+                  {COST_FIELDS.map((f) => (
+                    <label key={f.key} style={{ fontSize: '0.8rem' }}>
+                      {f.label} (₹)
+                      <input style={{ ...field, textAlign: 'right', borderColor: totals.invalidCosts.includes(f.key) ? 'var(--danger, #D92D20)' : 'var(--border)' }}
+                        inputMode="decimal" disabled={Boolean(viewing)} value={shownCosts[f.key]}
+                        onChange={(e) => edit(() => setCosts((c) => ({ ...c, [f.key]: e.target.value })))} />
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="glass-panel" style={{ ...panel, flex: '1 1 280px' }}>
+              <h2 style={h2}>Cost summary</h2>
+              {summary.map(([label, value]) => (
+                <div key={label} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, fontSize: '0.85rem', padding: '0.2rem 0' }}>
+                  <span className="text-secondary">{label}</span><span style={{ textAlign: 'right' }}>{value}</span>
+                </div>
+              ))}
+              <hr style={{ border: 0, borderTop: '1px solid var(--border)', margin: '0.6rem 0' }} />
+              {money.map(([label, value]) => (
+                <div key={label} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, padding: '0.25rem 0', fontWeight: 600 }}>
+                  <span className="text-secondary" style={{ fontWeight: 400 }}>{label}</span><span>{value}</span>
+                </div>
+              ))}
+              <div style={{ marginTop: '0.75rem', padding: '0.8rem', borderRadius: 10, background: 'rgba(22,138,69,0.1)' }}>
+                <div style={{ fontSize: '0.8rem' }}>Final manufacturing cost per kg</div>
+                <div style={{ fontSize: '1.8rem', fontWeight: 700 }}>{formatRupee(totals.costPerKg)}</div>
+              </div>
+              {totals.missingRates > 0 && <p className="text-secondary" style={{ fontSize: '0.8rem', marginTop: 8 }}>Enter {totals.missingRates} more rate(s) to complete the totals.</p>}
+              {!viewing && lines.some((l) => Number(l.rate) === 0 && l.rate !== '') && (
+                <p style={{ fontSize: '0.8rem', marginTop: 8, color: 'var(--warning, #B54708)' }}>An ingredient has a ₹0 rate.</p>
+              )}
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: '1rem' }}>
+                {!viewing && <button className="btn btn-primary" onClick={save} disabled={!canSave}><Save size={15} /> {saving ? 'Saving…' : 'Save Costing'}</button>}
+                <button className="btn btn-secondary" onClick={print} disabled={totals.costPerKg === null}><Printer size={15} /> Print</button>
+                <button className="btn btn-secondary" onClick={exportPdf} disabled={totals.costPerKg === null}><FileDown size={15} /> Export PDF</button>
+              </div>
+            </div>
+          </div>
+
+          <div className="glass-panel" style={panel}>
+            <h2 style={{ ...h2, display: 'flex', alignItems: 'center', gap: 6 }}><History size={18} /> Costing history</h2>
+            {batch.history.length === 0 ? <p className="text-secondary">No costing saved for this batch yet.</p> : (
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                  <thead><tr>{['Revision', 'Saved', 'By', 'Raw material', 'Total cost', 'Cost / kg', ''].map((h) => <th key={h} style={th}>{h}</th>)}</tr></thead>
+                  <tbody>
+                    {batch.history.map((c) => (
+                      <tr key={c.id}>
+                        <td style={td}>{c.revision_no}</td>
+                        <td style={td}>{showStamp(c.created_at)}</td>
+                        <td style={td}>{c.created_by_name}</td>
+                        <td style={num}>{formatRupee(c.raw_material_cost)}</td>
+                        <td style={num}>{formatRupee(c.total_cost)}</td>
+                        <td style={num}>{formatRupee(c.total_cost_per_kg)}</td>
+                        <td style={td}><button className="btn btn-secondary" onClick={() => setViewing(c)}>View</button></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <details className="glass-panel" style={panel}>
+            <summary style={{ cursor: 'pointer', fontWeight: 600 }}>Opening record history ({batch.audit.length})</summary>
+            {batch.audit.map((a) => (
+              <details key={`${a.revision}-${a.at}`} style={{ marginTop: 8, fontSize: '0.85rem' }}>
+                <summary style={{ cursor: 'pointer' }}>
+                  Rev {a.revision} · {a.action} · {a.actor_name} · {showStamp(a.at)}{a.reason ? ` · Reason: ${a.reason}` : ''}
+                </summary>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, marginTop: 6 }}>
+                  <AuditValue label="Previous" value={a.old_value} />
+                  <AuditValue label="New" value={a.new_value} />
+                </div>
+              </details>
+            ))}
+          </details>
+        </>
+      )}
+    </div>
+  );
+}
+
+function AuditValue({ label, value }) {
+  return (
+    <div style={{ flex: '1 1 240px' }}>
+      <strong>{label}</strong>
+      {!value ? <p className="text-secondary">—</p> : (
+        <ul style={{ margin: '4px 0 0 18px' }}>
+          <li>Batch {value.batch_ref} · {showDate(value.production_date)} · {value.status}</li>
+          {(value.ingredients || []).map((i) => (
+            <li key={i.id}>{i.raw_material_name}: {formatQty(i.bag_weight_kg)} kg × {i.bags} ({i.opening_status})</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}

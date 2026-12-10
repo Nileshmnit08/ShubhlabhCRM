@@ -11,6 +11,8 @@ import DailyPaymentScreen from '../screens/DailyPaymentScreen';
 import LabourDetailScreen from '../screens/LabourDetailScreen';
 import IndividualStatementScreen from '../screens/IndividualStatementScreen';
 import SettingsScreen from '../screens/SettingsScreen';
+import CompositionListScreen from '../screens/CompositionListScreen';
+import CompositionEditorScreen from '../screens/CompositionEditorScreen';
 
 const Stack = createNativeStackNavigator();
 
@@ -25,6 +27,10 @@ export default function RootNavigator() {
       >
         {/* Main 3 Bottom Tabs */}
         <Stack.Screen name="MainTabs" component={BottomTabNavigator} />
+
+        {/* Composition Material Opening (opened from the left menu) */}
+        <Stack.Screen name="CompositionList" component={CompositionListScreen} />
+        <Stack.Screen name="CompositionEditor" component={CompositionEditorScreen} />
 
         {/* Individual Labour History & Detail */}
         <Stack.Screen

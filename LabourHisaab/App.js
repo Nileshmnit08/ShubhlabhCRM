@@ -5,6 +5,7 @@ import React from 'react';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { LabourHisaabProvider } from './src/context/LabourHisaabContext';
+import { CompositionProvider } from './src/context/CompositionContext';
 import RootNavigator from './src/navigation/RootNavigator';
 
 export default function App() {
@@ -12,7 +13,9 @@ export default function App() {
     <SafeAreaProvider>
       <StatusBar style="dark" backgroundColor="#FFFFFF" />
       <LabourHisaabProvider>
-        <RootNavigator />
+        <CompositionProvider>
+          <RootNavigator />
+        </CompositionProvider>
       </LabourHisaabProvider>
     </SafeAreaProvider>
   );
