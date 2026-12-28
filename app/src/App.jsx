@@ -22,6 +22,8 @@ const Today = lazy(() => import('./pages/Today'));
 const CustomerList = lazy(() => import('./pages/Customers/List'));
 const CustomerForm = lazy(() => import('./pages/Customers/Form'));
 const CustomerView = lazy(() => import('./pages/Customers/View'));
+const FarmerDirectory = lazy(() => import('./pages/Customers/FarmerDirectory'));
+const FarmerAnalytics = lazy(() => import('./pages/Customers/FarmerAnalytics'));
 const DormantList = lazy(() => import('./pages/Customers/DormantList'));
 const ReactivationQueue = lazy(() => import('./pages/Customers/ReactivationQueue'));
 const Opportunities = lazy(() => import('./pages/Opportunities'));
@@ -334,6 +336,8 @@ function App() {
                   {/* Operational Areas (Daily Work) - Available to all Users */}
                   <Route path="customers">
                     <Route index element={<CustomerList />} />
+                    <Route path="farmers" element={<FarmerDirectory />} />
+                    <Route path="farmers/analytics" element={<FarmerAnalytics />} />
                     <Route path="new" element={<CustomerForm />} />
                     <Route path=":id" element={<CustomerView />} />
                     <Route path=":id/edit" element={<CustomerForm />} />

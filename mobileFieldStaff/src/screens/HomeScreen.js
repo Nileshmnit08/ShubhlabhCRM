@@ -315,6 +315,14 @@ export function HomeScreen({ navigation }) {
 
             {showMore && (
               <>
+                <Section title="Dairy Farmer Opportunities">
+                  <Row
+                    title="My Farmer Opportunities"
+                    subtitle="Visit today, follow-ups, hot interest, trials & repeat orders"
+                    onPress={() => navigation.navigate('MyFarmerOpportunities')}
+                  />
+                </Section>
+
                 <Section title="Schemes & Rewards">
                   {schemes.length ? schemes.map((scheme) => (
                     <Row key={scheme.id} title={scheme.name} subtitle={`Valid till: ${scheme.end_date}`}

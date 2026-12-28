@@ -142,8 +142,14 @@ export const AuthProvider = ({ children }) => {
   const login = async (email, password) => {
     try {
       setLoading(true);
-      const { error } = await supabase.auth.signInWithPassword({ email, password });
-      if (error) throw error;
+      const cleanEmail = String(email || '').trim();
+      const { error } = await supabase.auth.signInWithPassword({ email: cleanEmail, password });
+      if (error) {
+        if (error.message && error.message.includes('Database error querying schema')) {
+          throw new Error('Account configuration error on server (auth schema tokens). Please ask the administrator to run the auth repair SQL.');
+        }
+        throw error;
+      }
     } catch (error) {
       setLoading(false);
       throw error;

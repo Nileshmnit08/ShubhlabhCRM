@@ -12,6 +12,7 @@ import SectionErrorBoundary from '../../components/SectionErrorBoundary';
 import CustomerCommunicationPanel from '../../components/CustomerCommunicationPanel';
 import CustomerCommunicationTimeline from '../../components/CustomerCommunicationTimeline';
 import CustomerTransporterHistoryTab from '../../components/CustomerTransporterHistoryTab';
+import CustomerFarmerProfileTab from '../../components/CustomerFarmerProfileTab';
 
 export default function CustomerView({ isLeadMode = false }) {
   const { id } = useParams();
@@ -1145,6 +1146,11 @@ Please contact this customer and update Contact Information in CRM.`;
             Transporter History
           </button>
         )}
+        {!isLeadMode && (
+          <button className={`cv-tab ${activeTab==='farmerProfile'?'active':''}`} onClick={() => setActiveTab('farmerProfile')}>
+            Dairy Farmer Profile
+          </button>
+        )}
         <button className={`cv-tab ${activeTab==='followups'?'active':''}`} onClick={() => setActiveTab('followups')}>
           Follow-ups <span style={{ marginLeft: '0.25rem', opacity: 0.6 }}>{followUps.length}</span>
         </button>
@@ -2096,6 +2102,10 @@ Please contact this customer and update Contact Information in CRM.`;
 
       {activeTab === 'transporterHistory' && !isLeadMode && (
         <CustomerTransporterHistoryTab customerId={id} requirements={requirements} />
+      )}
+
+      {activeTab === 'farmerProfile' && !isLeadMode && (
+        <CustomerFarmerProfileTab customerId={id} canEdit={userProfile?.role === 'Admin'} userId={userProfile?.id} />
       )}
 
     </div>

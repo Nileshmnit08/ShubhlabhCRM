@@ -8,6 +8,8 @@ import { supabase } from '../lib/supabase';
 import { useSync } from '../context/SyncContext';
 import { useVisit } from '../context/VisitContext';
 import { SyncService } from '../services/SyncService';
+import { FarmerSurveyService } from '../services/FarmerSurveyService';
+import { SURVEY_STATUS } from '../utils/farmerSurvey';
 import { useFocusEffect } from '@react-navigation/native';
 import { useAuth } from '../context/AuthContext';
 
@@ -21,6 +23,8 @@ export function CustomerProfileScreen({ navigation, route }) {
   const [financials, setFinancials] = useState(null);
   const [demands, setDemands] = useState([]);
   const [recentActivity, setRecentActivity] = useState([]);
+  const [farmerProfile, setFarmerProfile] = useState(null);
+  const [surveyDismissedLater, setSurveyDismissedLater] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [voiceActive, setVoiceActive] = useState(false);
@@ -152,6 +156,8 @@ export function CustomerProfileScreen({ navigation, route }) {
       
       setRecentActivity(mergedActivity);
       setDemands(mergedDemands);
+      const fp = await FarmerSurveyService.fetchFarmerProfile(customerId);
+      setFarmerProfile(fp);
     } catch (err) {
       console.error(err);
       setError(err.message || 'Failed to load customer profile');
@@ -293,6 +299,59 @@ export function CustomerProfileScreen({ navigation, route }) {
             <MaterialIcons name="add-shopping-cart" size={22} color={colors.primary} />
             <Text style={styles.addOrderBtnText}>ADD ORDER (नया ऑर्डर)</Text>
           </TouchableOpacity>
+
+          {/* First Visit Farmer Survey Banner / Status */}
+          {(() => {
+            const surveyStatus = farmerProfile?.survey_status || SURVEY_STATUS.NOT_STARTED;
+            const isCompleted = surveyStatus === SURVEY_STATUS.COMPLETED;
+            if (isCompleted) {
+              return (
+                <TouchableOpacity
+                  style={{ marginBottom: 12, padding: 12, borderRadius: 10, backgroundColor: '#F0FDF4', borderWidth: 1, borderColor: '#BBF7D0', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
+                  onPress={() => navigation.navigate('FarmerFirstVisitSurvey', { customer })}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <MaterialIcons name="check-circle" size={18} color="#15803D" />
+                    <Text style={{ fontSize: 13, fontWeight: '700', color: '#15803D' }}>
+                      Farmer Profile: Completed (Update)
+                    </Text>
+                  </View>
+                  <MaterialIcons name="chevron-right" size={20} color="#15803D" />
+                </TouchableOpacity>
+              );
+            }
+            if (surveyDismissedLater) return null;
+            return (
+              <View style={{ marginBottom: 14, padding: 14, borderRadius: 12, backgroundColor: '#FFFBEB', borderWidth: 1, borderColor: '#FDE68A' }}>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                  <Text style={{ fontSize: 14, fontWeight: '700', color: '#92400E', flex: 1 }}>
+                    First Visit Farmer Survey – किसान की जानकारी भरें
+                  </Text>
+                  <View style={{ paddingHorizontal: 8, paddingVertical: 2, borderRadius: 12, backgroundColor: surveyStatus === SURVEY_STATUS.IN_PROGRESS ? '#DBEAFE' : '#FEF3C7' }}>
+                    <Text style={{ fontSize: 11, fontWeight: '700', color: surveyStatus === SURVEY_STATUS.IN_PROGRESS ? '#1D4ED8' : '#B45309' }}>
+                      {surveyStatus}
+                    </Text>
+                  </View>
+                </View>
+                <View style={{ flexDirection: 'row', gap: 10, marginTop: 8 }}>
+                  <TouchableOpacity
+                    style={{ flex: 1.4, backgroundColor: '#16A34A', paddingVertical: 9, borderRadius: 8, alignItems: 'center' }}
+                    onPress={() => navigation.navigate('FarmerFirstVisitSurvey', { customer })}
+                  >
+                    <Text style={{ color: '#FFF', fontWeight: '700', fontSize: 13 }}>
+                      {surveyStatus === SURVEY_STATUS.IN_PROGRESS ? 'Resume Survey' : 'Start Survey'}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={{ flex: 1, backgroundColor: '#FFF', paddingVertical: 9, borderRadius: 8, alignItems: 'center', borderWidth: 1, borderColor: '#CBD5E1' }}
+                    onPress={() => setSurveyDismissedLater(true)}
+                  >
+                    <Text style={{ color: '#475569', fontWeight: '600', fontSize: 13 }}>Complete Later</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            );
+          })()}
 
           <View style={styles.quickGrid}>
             <TouchableOpacity style={styles.quickBtn} onPress={() => Linking.openURL(`tel:${customer.mobile || ''}`)}>

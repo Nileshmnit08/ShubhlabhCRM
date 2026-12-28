@@ -28,4 +28,6 @@ export { AttendanceHistoryScreen } from './AttendanceHistoryScreen';
 export { LeaveRequestsScreen } from './LeaveRequestsScreen';
 export { LeaveApplicationScreen } from './LeaveApplicationScreen';
 export { VisitorRegisterScreen } from './VisitorRegisterScreen';
+export { FarmerFirstVisitSurveyScreen } from './FarmerFirstVisitSurveyScreen';
+export { MyFarmerOpportunitiesScreen } from './MyFarmerOpportunitiesScreen';
 

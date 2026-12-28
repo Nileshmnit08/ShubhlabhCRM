@@ -428,6 +428,7 @@ export default function CustomerList({ isLeadMode = false }) {
           <p className="text-secondary" style={{marginTop: '0.25rem'}}>Manage and filter your CRM parties securely.</p>
         </div>
         <div style={{display: 'flex', gap: '0.75rem', alignItems: 'center'}}>
+          {!isLeadMode && <Link to="/customers/farmers" className="btn btn-secondary">Dairy Farmers</Link>}
           <button className="btn btn-secondary" onClick={fetchCustomers}>Refresh</button>
           <Link to={isLeadMode ? "/leads/new" : "/customers/new"} className="btn btn-primary"><Plus size={18} /> Add {isLeadMode ? 'Lead' : 'Customer'}</Link>
         </div>

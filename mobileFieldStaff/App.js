@@ -52,7 +52,9 @@ import {
   AttendanceHistoryScreen,
   LeaveRequestsScreen,
   LeaveApplicationScreen,
-  VisitorRegisterScreen
+  VisitorRegisterScreen,
+  FarmerFirstVisitSurveyScreen,
+  MyFarmerOpportunitiesScreen
 } from './src/screens';
 import { NotificationProvider, useNotifications } from './src/context/NotificationContext';
 import { VisitProvider } from './src/context/VisitContext';
@@ -268,6 +270,16 @@ function RootNavigator() {
       <Stack.Screen
         name="VisitorRegister"
         component={VisitorRegisterScreen}
+        options={{ headerShown: false }}
+      />
+      <Stack.Screen
+        name="FarmerFirstVisitSurvey"
+        component={FarmerFirstVisitSurveyScreen}
+        options={{ headerShown: false }}
+      />
+      <Stack.Screen
+        name="MyFarmerOpportunities"
+        component={MyFarmerOpportunitiesScreen}
         options={{ headerShown: false }}
       />
     </Stack.Navigator>

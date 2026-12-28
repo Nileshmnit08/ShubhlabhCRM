@@ -308,9 +308,10 @@ export class SyncService {
              'staff_tracking_sessions': 7,
              'staff_location_history': 8,
              'crm_visits': 9,
-             'staff_travel_segments': 10,
-             'crm_call_events': 11,
-             'crm_notifications': 12
+             'crm_farmer_profiles': 10,
+             'staff_travel_segments': 11,
+             'crm_call_events': 12,
+             'crm_notifications': 13
            };
            
            const sortedQueue = [...activeQueue].sort((a, b) => {
