@@ -172,11 +172,11 @@ export default function CustomerFarmerProfileTab({ customerId, canEdit = false, 
   const tierResult = classifyFarmerByCriteria(p, data.classificationConfig);
   const interestStyle = INTEREST_BADGE[p.interest_level] || { bg: '#f3f4f6', color: '#374151', border: '#d1d5db' };
   const lastVisit = visitsData.rows?.[0] || data.visits?.[0] || null;
-  const lat = p.latitude || party.latitude;
-  const lng = p.longitude || party.longitude;
+  const lat = p.farm_latitude || p.latitude || party.latitude;
+  const lng = p.farm_longitude || p.longitude || party.longitude;
   const totalVisitPages = Math.max(1, Math.ceil((visitsData.totalCount || 0) / (visitsData.pageSize || 5)));
   const telHref = buildTelLink(party.mobile);
-  const waHref = buildWhatsAppLink(party.mobile, `Namaste ${party.contact_name || party.firm_name || ''}`);
+  const waHref = buildWhatsAppLink(party.mobile, `Namaste ${party.display_name || party.legal_or_core_name || ''}`);
 
   const toggleProblem = (prob) => {
     const cur = Array.isArray(form.farmer_problems) ? form.farmer_problems : [];
@@ -270,9 +270,9 @@ export default function CustomerFarmerProfileTab({ customerId, canEdit = false, 
               ['fat_measurement_date', 'Fat Measured Date', 'date'],
               ['fat_measurement_source', 'Fat Source (Dairy/Lab)', 'text'],
               ['current_feed_brand', 'Current Feed Brand', 'text'],
-              ['daily_concentrate_qty_kg', 'Daily Feed (kg)', 'number'],
+              ['daily_concentrate_kg', 'Daily Feed (kg)', 'number'],
               ['monthly_feed_expenditure', 'Monthly Feed Spend (₹)', 'number'],
-              ['expected_monthly_requirement_kg', 'Expected Monthly Req (kg)', 'number'],
+              ['expected_monthly_qty', 'Expected Monthly Req (kg)', 'number'],
               ['decision_maker', 'Decision Maker', 'text'],
               ['next_follow_up_date', 'Next Follow-up Date', 'date'],
             ].map(([field, label, type]) => (
@@ -345,7 +345,7 @@ export default function CustomerFarmerProfileTab({ customerId, canEdit = false, 
         {/* A. Farmer Overview */}
         <div className="glass-panel" style={{ padding: '1rem' }}>
           <h4 style={{ marginTop: 0 }}>A. Farmer Overview</h4>
-          <div>Farmer Name: <strong>{party.contact_name || party.firm_name || '—'}</strong></div>
+          <div>Farmer Name: <strong>{party.display_name || party.legal_or_core_name || '—'}</strong></div>
           <div>Farm Name: <strong>{p.farm_name || '—'}</strong></div>
           <div>Mobile: <strong>{party.mobile || '—'}</strong></div>
           <div>Village / Tehsil / District: <strong>{[p.village || party.city, p.tehsil, p.district || party.state].filter(Boolean).join(', ') || '—'}</strong></div>
@@ -391,7 +391,7 @@ export default function CustomerFarmerProfileTab({ customerId, canEdit = false, 
         <div className="glass-panel" style={{ padding: '1rem' }}>
           <h4 style={{ marginTop: 0 }}>D. Feeding Practices</h4>
           <div>Current Feed Brand: <strong>{p.current_feed_brand || '—'}</strong></div>
-          <div>Daily Concentrate Qty: <strong>{p.daily_concentrate_qty_kg ?? '—'} kg/day</strong></div>
+          <div>Daily Concentrate Qty: <strong>{p.daily_concentrate_kg ?? '—'} kg/day</strong></div>
           <div>Green Fodder: <strong>{p.green_fodder_availability || '—'}</strong> | Dry Fodder: <strong>{p.dry_fodder_availability || '—'}</strong></div>
           <div>Mineral Mixture: <strong>{p.mineral_mixture_usage || '—'}</strong></div>
           <div>Bypass Fat / Protein: <strong>{p.bypass_fat_usage || '—'} / {p.bypass_protein_usage || '—'}</strong></div>
@@ -410,14 +410,14 @@ export default function CustomerFarmerProfileTab({ customerId, canEdit = false, 
               <span className="text-secondary">No problems recorded</span>
             )}
           </div>
-          {p.problem_notes && <div style={{ fontSize: '0.85rem' }}>Notes: {p.problem_notes}</div>}
+          {(p.problems_notes || p.problem_notes) && <div style={{ fontSize: '0.85rem' }}>Notes: {p.problems_notes || p.problem_notes}</div>}
         </div>
 
         {/* F. Product Interest */}
         <div className="glass-panel" style={{ padding: '1rem' }}>
           <h4 style={{ marginTop: 0 }}>F. Product Interest</h4>
           <div>Products Discussed: <strong>{Array.isArray(p.products_discussed) && p.products_discussed.length ? p.products_discussed.join(', ') : '—'}</strong></div>
-          <div>Expected Monthly Req: <strong>{p.expected_monthly_requirement_kg ? `${p.expected_monthly_requirement_kg} kg` : '—'}</strong></div>
+          <div>Expected Monthly Req: <strong>{p.expected_monthly_qty ? `${p.expected_monthly_qty} kg` : '—'}</strong></div>
           <div>Purchase Decision-Maker: <strong>{p.decision_maker || '—'}</strong></div>
           <div>Salesperson Remarks: <strong>{p.salesman_remarks || '—'}</strong></div>
           <div>Last Discussion Date: <strong>{p.updated_at ? new Date(p.updated_at).toLocaleDateString() : '—'}</strong></div>

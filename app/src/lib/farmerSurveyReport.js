@@ -12,8 +12,8 @@ function isMissingTableError(err) {
   return (
     code === 'PGRST205' ||
     code === '42P01' ||
-    msg.includes('does not exist') ||
-    msg.includes('could not find the table')
+    msg.includes('could not find the table') ||
+    (msg.includes('relation "') && msg.includes('does not exist'))
   );
 }
 
@@ -100,7 +100,7 @@ export async function fetchFarmerSurveyReport(
     supabase
       .from('crm_farmer_profiles')
       .select(
-        'id, party_id, farm_name, village, tehsil, district, total_adult_cows, total_adult_buffaloes, milking_cows, milking_buffaloes, dry_animals, pregnant_animals, calves_heifers, daily_cow_milk_litres, daily_buffalo_milk_litres, cow_milk_fat_pct, buffalo_milk_fat_pct, fat_measurement_date, fat_measurement_source, milk_selling_channel, current_feed_brand, daily_concentrate_qty_kg, green_fodder_availability, dry_fodder_availability, mineral_mixture_usage, bypass_fat_usage, bypass_protein_usage, monthly_feed_expenditure, farmer_problems, problem_notes, products_discussed, expected_monthly_requirement_kg, decision_maker, interest_level, next_follow_up_date, salesman_remarks, survey_status, submitted_by, created_at, updated_at, crm_parties!inner(id, firm_name, contact_name, mobile, city, state, assigned_owner_id)',
+        'id, party_id, farm_name, village, tehsil, district, total_adult_cows, total_adult_buffaloes, milking_cows, milking_buffaloes, dry_animals, pregnant_animals, calves_heifers, daily_cow_milk_litres, daily_buffalo_milk_litres, cow_milk_fat_pct, buffalo_milk_fat_pct, fat_measurement_date, fat_measurement_source, milk_selling_channel, current_feed_brand, daily_concentrate_kg, green_fodder_availability, dry_fodder_availability, mineral_mixture_usage, bypass_fat_usage, bypass_protein_usage, monthly_feed_expenditure, farmer_problems, problems_notes, products_discussed, expected_monthly_qty, decision_maker, interest_level, next_follow_up_date, salesman_remarks, survey_status, submitted_by, created_at, updated_at, crm_parties!inner(id, display_name, legal_or_core_name, mobile, city, state, assigned_owner_id)',
         { count: 'exact' }
       ),
     filters,
@@ -157,7 +157,7 @@ export async function fetchFarmerSurveyReport(
 
   const enrichedRows = rawRows.map((r) => ({
     ...r,
-    farmerName: r.crm_parties?.contact_name || r.crm_parties?.firm_name || r.farm_name || 'Farmer',
+    farmerName: r.crm_parties?.display_name || r.crm_parties?.legal_or_core_name || r.farm_name || 'Farmer',
     mobile: r.crm_parties?.mobile || '',
     salespersonName: staffMap.get(r.submitted_by) || 'Unassigned',
     dailyMilkLitres:

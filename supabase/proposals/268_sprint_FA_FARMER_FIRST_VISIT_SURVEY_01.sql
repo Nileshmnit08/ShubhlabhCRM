@@ -121,33 +121,40 @@ ALTER TABLE public.crm_farmer_profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.crm_farmer_profile_history ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.crm_farmer_classification_config ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS "Admin full access on farmer profiles" ON public.crm_farmer_profiles;
 CREATE POLICY "Admin full access on farmer profiles" ON public.crm_farmer_profiles
     FOR ALL TO authenticated USING (public.is_admin()) WITH CHECK (public.is_admin());
 
+DROP POLICY IF EXISTS "Staff read assigned farmer profiles" ON public.crm_farmer_profiles;
 CREATE POLICY "Staff read assigned farmer profiles" ON public.crm_farmer_profiles
     FOR SELECT TO authenticated USING (
         submitted_by = auth.uid() OR
         EXISTS (SELECT 1 FROM public.crm_parties p WHERE p.id = crm_farmer_profiles.party_id AND p.assigned_owner_id = auth.uid())
     );
 
+DROP POLICY IF EXISTS "Staff insert/update assigned farmer profiles" ON public.crm_farmer_profiles;
 CREATE POLICY "Staff insert/update assigned farmer profiles" ON public.crm_farmer_profiles
     FOR INSERT TO authenticated WITH CHECK (
         submitted_by = auth.uid() OR
         EXISTS (SELECT 1 FROM public.crm_parties p WHERE p.id = crm_farmer_profiles.party_id AND p.assigned_owner_id = auth.uid())
     );
 
+DROP POLICY IF EXISTS "Staff update assigned farmer profiles" ON public.crm_farmer_profiles;
 CREATE POLICY "Staff update assigned farmer profiles" ON public.crm_farmer_profiles
     FOR UPDATE TO authenticated USING (
         submitted_by = auth.uid() OR
         EXISTS (SELECT 1 FROM public.crm_parties p WHERE p.id = crm_farmer_profiles.party_id AND p.assigned_owner_id = auth.uid())
     );
 
+DROP POLICY IF EXISTS "Admin read farmer history" ON public.crm_farmer_profile_history;
 CREATE POLICY "Admin read farmer history" ON public.crm_farmer_profile_history
     FOR SELECT TO authenticated USING (public.is_admin());
 
+DROP POLICY IF EXISTS "Authenticated read classification config" ON public.crm_farmer_classification_config;
 CREATE POLICY "Authenticated read classification config" ON public.crm_farmer_classification_config
     FOR SELECT TO authenticated USING (true);
 
+DROP POLICY IF EXISTS "Admin manage classification config" ON public.crm_farmer_classification_config;
 CREATE POLICY "Admin manage classification config" ON public.crm_farmer_classification_config
     FOR ALL TO authenticated USING (public.is_admin()) WITH CHECK (public.is_admin());
 

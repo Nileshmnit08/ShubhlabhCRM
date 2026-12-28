@@ -18,8 +18,8 @@ function isMissingTableError(err) {
   return (
     code === 'PGRST205' ||
     code === '42P01' ||
-    msg.includes('does not exist') ||
-    msg.includes('could not find the table')
+    msg.includes('could not find the table') ||
+    (msg.includes('relation "') && msg.includes('does not exist'))
   );
 }
 
@@ -64,9 +64,9 @@ export function validateFarmerProfileUpdate(data = {}) {
   const buffMilk = toNum(data.daily_buffalo_milk_litres);
   const cowFat = toNum(data.cow_milk_fat_pct);
   const buffFat = toNum(data.buffalo_milk_fat_pct);
-  const feedQty = toNum(data.daily_concentrate_qty_kg);
+  const feedQty = toNum(data.daily_concentrate_kg ?? data.daily_concentrate_qty_kg);
   const feedExp = toNum(data.monthly_feed_expenditure);
-  const reqKg = toNum(data.expected_monthly_requirement_kg);
+  const reqKg = toNum(data.expected_monthly_qty ?? data.expected_monthly_requirement_kg);
 
   const nonNegChecks = [
     ['Total adult cows', cows],
@@ -132,7 +132,7 @@ export async function fetchCustomerFarmerData(supabase, customerId) {
     supabase.from('crm_farmer_classification_config').select('*').order('sort_order'),
     supabase
       .from('crm_parties')
-      .select('id, firm_name, contact_name, mobile, city, state, address, assigned_owner_id, latitude, longitude')
+      .select('id, display_name, legal_or_core_name, mobile, city, state, assigned_owner_id, latitude, longitude')
       .eq('id', customerId)
       .maybeSingle(),
     supabase.from('products').select('id, name, category').eq('active', true).order('name').limit(200),
@@ -262,7 +262,7 @@ export async function fetchFarmerFollowUps(
   let query = supabase
     .from('follow_ups')
     .select(
-      'id, party_id, owner_id, due_at, status, priority, notes, completed_at, follow_up_type, crm_parties!inner(id, firm_name, contact_name, mobile, city, state)'
+      'id, party_id, owner_id, due_at, status, priority, notes, completed_at, follow_up_type, crm_parties!inner(id, display_name, legal_or_core_name, mobile, city, state)'
     )
     .neq('status', 'Cancelled')
     .order('due_at', { ascending: true })
@@ -281,7 +281,7 @@ export async function fetchFarmerFollowUps(
     .map((item) => ({
       ...item,
       category: deriveFollowUpCategory(item, effectiveToday),
-      partyName: item.crm_parties?.firm_name || item.crm_parties?.contact_name || 'Farmer',
+      partyName: item.crm_parties?.display_name || item.crm_parties?.legal_or_core_name || 'Farmer',
       partyMobile: item.crm_parties?.mobile || '',
       partyTerritory: [item.crm_parties?.city, item.crm_parties?.state].filter(Boolean).join(', '),
     }))
@@ -334,7 +334,7 @@ export async function saveFarmerProfileWithConcurrency(
     fat_measurement_source: form.fat_measurement_source || null,
     milk_selling_channel: form.milk_selling_channel || null,
     current_feed_brand: form.current_feed_brand || null,
-    daily_concentrate_qty_kg: cleanNum(form.daily_concentrate_qty_kg),
+    daily_concentrate_kg: cleanNum(form.daily_concentrate_kg ?? form.daily_concentrate_qty_kg),
     green_fodder_availability: form.green_fodder_availability || null,
     dry_fodder_availability: form.dry_fodder_availability || null,
     mineral_mixture_usage: form.mineral_mixture_usage || null,
@@ -342,9 +342,9 @@ export async function saveFarmerProfileWithConcurrency(
     bypass_protein_usage: form.bypass_protein_usage || null,
     monthly_feed_expenditure: cleanNum(form.monthly_feed_expenditure),
     farmer_problems: Array.isArray(form.farmer_problems) ? form.farmer_problems : [],
-    problem_notes: form.problem_notes || null,
+    problems_notes: form.problems_notes ?? form.problem_notes ?? null,
     products_discussed: Array.isArray(form.products_discussed) ? form.products_discussed : [],
-    expected_monthly_requirement_kg: cleanNum(form.expected_monthly_requirement_kg),
+    expected_monthly_qty: cleanNum(form.expected_monthly_qty ?? form.expected_monthly_requirement_kg),
     decision_maker: form.decision_maker || null,
     interest_level: form.interest_level || null,
     next_follow_up_date: form.next_follow_up_date || null,
@@ -437,7 +437,7 @@ export async function fetchFarmerDirectoryPage(
   let query = supabase
     .from('crm_farmer_profiles')
     .select(
-      'id, party_id, farm_name, village, tehsil, district, total_adult_cows, total_adult_buffaloes, daily_cow_milk_litres, daily_buffalo_milk_litres, current_feed_brand, products_discussed, survey_status, interest_level, next_follow_up_date, submitted_by, updated_at, crm_parties!inner(id, firm_name, contact_name, mobile, city, state, assigned_owner_id)',
+      'id, party_id, farm_name, village, tehsil, district, total_adult_cows, total_adult_buffaloes, daily_cow_milk_litres, daily_buffalo_milk_litres, current_feed_brand, products_discussed, survey_status, interest_level, next_follow_up_date, submitted_by, updated_at, crm_parties!inner(id, display_name, legal_or_core_name, mobile, city, state, assigned_owner_id)',
       { count: 'exact' }
     )
     .order('updated_at', { ascending: false })
@@ -467,7 +467,7 @@ export async function fetchFarmerDirectoryPage(
   if (filters.search) {
     const q = String(filters.search).trim();
     query = query.or(
-      `firm_name.ilike.%${q}%,contact_name.ilike.%${q}%,mobile.ilike.%${q}%`,
+      `display_name.ilike.%${q}%,legal_or_core_name.ilike.%${q}%,mobile.ilike.%${q}%`,
       { foreignTable: 'crm_parties' }
     );
   }

@@ -42,8 +42,8 @@ function isMissingTableError(err) {
   return (
     code === 'PGRST205' ||
     code === '42P01' ||
-    msg.includes('does not exist') ||
-    msg.includes('could not find the table')
+    msg.includes('could not find the table') ||
+    (msg.includes('relation "') && msg.includes('does not exist'))
   );
 }
 
@@ -201,7 +201,7 @@ export function computeFarmerSalesFunnel({
 
   const reqIdentified = new Set();
   for (const p of profiles || []) {
-    if ((Number(p.expected_monthly_requirement_kg) || 0) > 0) reqIdentified.add(p.party_id);
+    if ((Number(p.expected_monthly_qty ?? p.expected_monthly_requirement_kg) || 0) > 0) reqIdentified.add(p.party_id);
   }
   for (const o of opportunities || []) {
     if (registered.has(o.party_id)) reqIdentified.add(o.party_id);
@@ -502,7 +502,7 @@ export function computeFarmerRetention({
 
     return {
       partyId: p.party_id,
-      farmerName: p.crm_parties?.contact_name || p.crm_parties?.firm_name || p.farm_name || 'Farmer',
+      farmerName: p.crm_parties?.display_name || p.crm_parties?.legal_or_core_name || p.farm_name || 'Farmer',
       village: p.village || p.crm_parties?.city || '',
       lastOrderDate: lastOrder?.created_at || null,
       lastDispatchedQty: lastDisp ? (lastDisp.dispatched_qty ?? lastDisp.quantity ?? null) : null,
@@ -604,7 +604,7 @@ export async function fetchFarmerAnalyticsBundle(supabase, { userId = null, isAd
       supabase
         .from('crm_farmer_profiles')
         .select(
-          'id, party_id, farm_name, village, tehsil, district, total_adult_cows, total_adult_buffaloes, current_feed_brand, farmer_problems, products_discussed, expected_monthly_requirement_kg, survey_status, interest_level, next_follow_up_date, submitted_by, created_at, updated_at, crm_parties!inner(id, firm_name, contact_name, mobile, city, state, assigned_owner_id)'
+          'id, party_id, farm_name, village, tehsil, district, total_adult_cows, total_adult_buffaloes, current_feed_brand, farmer_problems, products_discussed, expected_monthly_qty, survey_status, interest_level, next_follow_up_date, submitted_by, created_at, updated_at, crm_parties!inner(id, display_name, legal_or_core_name, mobile, city, state, assigned_owner_id)'
         )
         .order('updated_at', { ascending: false })
         .limit(500),
@@ -649,10 +649,23 @@ export async function fetchFarmerAnalyticsBundle(supabase, { userId = null, isAd
         .limit(200),
     ]);
 
-  const notProvisioned = Boolean(
-    (profRes.error && isMissingTableError(profRes.error)) ||
-      (oppRes.error && isMissingTableError(oppRes.error))
-  );
+  const missingDependencies = [];
+  if (profRes.error && isMissingTableError(profRes.error)) missingDependencies.push('crm_farmer_profiles');
+  if (oppRes.error && isMissingTableError(oppRes.error)) missingDependencies.push('crm_farmer_opportunities');
+  if (cfgRes.error && isMissingTableError(cfgRes.error)) missingDependencies.push('crm_farmer_classification_config');
+  if (anaCfgRes.error && isMissingTableError(anaCfgRes.error)) missingDependencies.push('crm_farmer_analytics_config');
+
+  const queryErrors = [
+    profRes.error && !isMissingTableError(profRes.error) ? `crm_farmer_profiles: ${profRes.error.message}` : null,
+    oppRes.error && !isMissingTableError(oppRes.error) ? `crm_farmer_opportunities: ${oppRes.error.message}` : null,
+    cfgRes.error && !isMissingTableError(cfgRes.error) ? `crm_farmer_classification_config: ${cfgRes.error.message}` : null,
+    anaCfgRes.error && !isMissingTableError(anaCfgRes.error) ? `crm_farmer_analytics_config: ${anaCfgRes.error.message}` : null,
+  ].filter(Boolean);
+
+  const notProvisioned = missingDependencies.length > 0;
+  let dbStatus = 'ready';
+  if (notProvisioned) dbStatus = 'partial';
+  else if (queryErrors.length > 0) dbStatus = 'error';
 
   let profiles = profRes.data || [];
   let opportunities = oppRes.error ? [] : oppRes.data || [];
@@ -676,6 +689,9 @@ export async function fetchFarmerAnalyticsBundle(supabase, { userId = null, isAd
 
   return {
     notProvisioned,
+    dbStatus,
+    missingDependencies,
+    queryErrors,
     profiles,
     opportunities,
     classificationConfig,

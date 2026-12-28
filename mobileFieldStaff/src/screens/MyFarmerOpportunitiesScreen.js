@@ -45,7 +45,7 @@ export function MyFarmerOpportunitiesScreen({ navigation }) {
       const [profRes, oppRes, fuRes, reqRes] = await Promise.all([
         supabase
           .from('crm_farmer_profiles')
-          .select('id, party_id, farm_name, village, interest_level, next_follow_up_date, submitted_by, crm_parties!inner(id, firm_name, contact_name, mobile, assigned_owner_id)')
+          .select('id, party_id, farm_name, village, interest_level, next_follow_up_date, submitted_by, crm_parties!inner(id, display_name, legal_or_core_name, mobile, assigned_owner_id)')
           .limit(200),
         supabase.from('crm_farmer_opportunities').select('id, party_id, product_name, status').limit(200),
         supabase.from('follow_ups').select('id, party_id, due_at, status').neq('status', 'Cancelled').limit(200),
@@ -123,7 +123,7 @@ export function MyFarmerOpportunitiesScreen({ navigation }) {
           ) : (
             items.map((f) => {
               const party = f.crm_parties || {};
-              const name = party.contact_name || party.firm_name || f.farm_name || 'Farmer';
+              const name = party.display_name || party.legal_or_core_name || f.farm_name || 'Farmer';
               return (
                 <TouchableOpacity
                   key={f.party_id || f.id}

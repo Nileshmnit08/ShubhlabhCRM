@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useMemo, useCallback, useContext } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import {
   BarChart3,
   ArrowLeft,
@@ -10,6 +10,11 @@ import {
   ChevronLeft,
   ChevronRight,
   X,
+  CheckCircle2,
+  AlertTriangle,
+  ShieldAlert,
+  Settings,
+  ArrowRight,
 } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { AuthContext } from '../../AuthContext';
@@ -35,12 +40,23 @@ const TABS = [
   { id: 'retention', label: 'Farmer Retention' },
 ];
 
+const INTEREST_COLORS = {
+  Hot: { bg: '#fef2f2', color: '#dc2626', border: '#fecaca' },
+  Warm: { bg: '#fffbeb', color: '#d97706', border: '#fde68a' },
+  Cold: { bg: '#eff6ff', color: '#2563eb', border: '#bfdbfe' },
+  Unrated: { bg: '#f1f5f9', color: '#475569', border: '#cbd5e1' },
+};
+
+const fmtNum = (n) => new Intl.NumberFormat('en-IN').format(Number(n) || 0);
+
 export default function FarmerAnalytics() {
   const { userProfile } = useContext(AuthContext);
+  const navigate = useNavigate();
   const [activeTab, setActiveTab] = useState('overview');
   const [loading, setLoading] = useState(true);
   const [bundle, setBundle] = useState(null);
   const [inactiveDaysThreshold, setInactiveDaysThreshold] = useState('');
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   // Opportunity pagination & modals
   const [oppPage, setOppPage] = useState(1);
@@ -83,13 +99,29 @@ export default function FarmerAnalytics() {
   }, [userProfile?.id, userProfile?.role]);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    let active = true;
+    (async () => {
+      const data = await fetchFarmerAnalyticsBundle(supabase, {
+        userId: userProfile?.id || null,
+        isAdmin: userProfile?.role === 'Admin',
+      });
+      if (!active) return;
+      setBundle(data);
+      const cfgDays = data.analyticsConfig?.inactive_days_threshold?.days;
+      if (cfgDays !== undefined && cfgDays !== null) {
+        setInactiveDaysThreshold(String(cfgDays));
+      }
+      setLoading(false);
+    })();
+    return () => {
+      active = false;
+    };
+  }, [userProfile?.id, userProfile?.role]);
 
   const todayYmd = useMemo(() => toIstDateYmd(new Date().toISOString()), []);
 
   const kpis = useMemo(() => {
-    if (!bundle) return null;
+    if (!bundle || bundle.dbStatus === 'error') return null;
     return computeFarmerKPIs({
       profiles: bundle.profiles,
       visits: bundle.visits,
@@ -101,7 +133,7 @@ export default function FarmerAnalytics() {
   }, [bundle, todayYmd]);
 
   const funnel = useMemo(() => {
-    if (!bundle) return [];
+    if (!bundle || bundle.dbStatus === 'error') return [];
     return computeFarmerSalesFunnel({
       profiles: bundle.profiles,
       visits: bundle.visits,
@@ -115,7 +147,13 @@ export default function FarmerAnalytics() {
     if (!bundle) return { size: {}, interest: {}, purchase: {} };
     const size = {};
     const interest = { Hot: 0, Warm: 0, Cold: 0, Unrated: 0 };
-    const purchase = {};
+    const purchase = {
+      'New Farmer': 0,
+      'Trial Customer': 0,
+      'First-Time Buyer': 0,
+      'Repeat Buyer': 0,
+      'Inactive Customer': 0,
+    };
 
     const dispByParty = new Map();
     const reqToParty = new Map(bundle.requirements.map((r) => [r.id, r.party_id]));
@@ -170,7 +208,7 @@ export default function FarmerAnalytics() {
         return {
           ...f,
           priorityTier: priority,
-          farmerName: prof.crm_parties?.contact_name || prof.crm_parties?.firm_name || 'Farmer',
+          farmerName: prof.crm_parties?.display_name || prof.crm_parties?.legal_or_core_name || prof.farm_name || 'Farmer',
           mobile: prof.crm_parties?.mobile || '',
           village: prof.village || prof.crm_parties?.city || '',
         };
@@ -272,124 +310,296 @@ export default function FarmerAnalytics() {
     await load();
   };
 
-  if (loading || !bundle) {
-    return <div className="glass-panel" style={{ padding: '2rem' }}>Loading Dairy Farmer Business Intelligence...</div>;
-  }
+  const profileMap = new Map((bundle?.profiles || []).map((p) => [p.party_id, p]));
+  const staffMap = new Map((bundle?.staffList || []).map((s) => [s.id, s.display_name || s.email]));
+  const totalOppPages = Math.max(1, Math.ceil((bundle?.opportunities?.length || 0) / oppPageSize));
+  const pagedOpps = (bundle?.opportunities || []).slice(
+    (oppPage - 1) * oppPageSize,
+    oppPage * oppPageSize
+  );
 
-  const profileMap = new Map(bundle.profiles.map((p) => [p.party_id, p]));
-  const staffMap = new Map(bundle.staffList.map((s) => [s.id, s.display_name || s.email]));
-  const totalOppPages = Math.max(1, Math.ceil(bundle.opportunities.length / oppPageSize));
-  const pagedOpps = bundle.opportunities.slice((oppPage - 1) * oppPageSize, oppPage * oppPageSize);
+  const renderDbStatusBadge = () => {
+    if (loading || !bundle) {
+      return (
+        <span className="badge" style={{ background: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1' }}>
+          Verification Pending…
+        </span>
+      );
+    }
+    if (bundle.dbStatus === 'ready') {
+      return (
+        <span className="badge" style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+          <CheckCircle2 size={13} /> Database Ready
+        </span>
+      );
+    }
+    if (bundle.dbStatus === 'partial') {
+      return (
+        <span className="badge" style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+          <AlertTriangle size={13} /> Partial Availability
+        </span>
+      );
+    }
+    return (
+      <span className="badge" style={{ background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+        <ShieldAlert size={13} /> Access Error
+      </span>
+    );
+  };
+
+  const KpiCard = ({ label, value, tone = 'neutral', onClick }) => {
+    const toneStyles = {
+      neutral: { border: '1px solid var(--border)', accent: 'var(--text-primary)' },
+      success: { border: '1px solid #a7f3d0', accent: '#047857' },
+      warning: { border: '1px solid #fde68a', accent: '#b45309' },
+      danger: { border: '1px solid #fecaca', accent: '#dc2626' },
+    }[tone];
+
+    return (
+      <div
+        className="glass-panel"
+        onClick={onClick}
+        role={onClick ? 'button' : undefined}
+        tabIndex={onClick ? 0 : undefined}
+        style={{
+          padding: '1rem 1.1rem',
+          border: toneStyles.border,
+          cursor: onClick ? 'pointer' : 'default',
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'space-between',
+          minHeight: '92px',
+          transition: 'transform 0.15s ease',
+        }}
+      >
+        <div style={{ fontSize: '0.8rem', fontWeight: 500, color: 'var(--text-secondary)' }}>{label}</div>
+        <div style={{ fontSize: '1.55rem', fontWeight: 700, color: toneStyles.accent, marginTop: '0.35rem' }}>
+          {loading ? '…' : kpis === null ? '—' : value}
+        </div>
+      </div>
+    );
+  };
 
   return (
-    <div className="animate-fade-in" style={{ paddingBottom: '3rem' }}>
-      <div className="page-header" style={{ flexWrap: 'wrap', gap: '1rem', padding: '1rem 0', borderBottom: '1px solid var(--border)' }}>
+    <div className="animate-fade-in" style={{ paddingBottom: '3rem', maxWidth: '100%', overflowX: 'hidden' }}>
+      {/* Improved Page Header */}
+      <div
+        className="page-header"
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '0.85rem',
+          padding: '1rem 0',
+          borderBottom: '1px solid var(--border)',
+        }}
+      >
         <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-            <Link to="/customers/farmers" className="btn btn-secondary" style={{ padding: '0.35rem 0.65rem' }}>
-              <ArrowLeft size={16} /> Farmer Directory
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+            <Link to="/customers/farmers" className="btn btn-secondary" style={{ height: 34, padding: '0 0.7rem', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+              <ArrowLeft size={15} /> Farmer Directory
             </Link>
-            <h1 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <BarChart3 size={26} /> Dairy Farmer Business Intelligence
+            <h1 style={{ margin: 0, fontSize: '1.45rem', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+              <BarChart3 size={24} color="var(--primary)" /> Dairy Farmer Business Intelligence
             </h1>
+            {renderDbStatusBadge()}
           </div>
-          <p className="text-secondary" style={{ marginTop: '0.25rem' }}>
-            Farmer KPIs, segmentation, approved product opportunities, sales funnel, and retention.
+          <p className="text-secondary" style={{ marginTop: '0.3rem', marginBottom: 0, fontSize: '0.88rem' }}>
+            Farmer survey coverage, segmentation, approved product opportunities, sales funnel, and retention.
           </p>
         </div>
-        <div style={{ display: 'flex', gap: '0.5rem' }}>
-          <button className="btn btn-secondary" onClick={load}><RefreshCw size={14} /> Refresh</button>
-          <button className="btn btn-primary" onClick={() => setCreateOpen(true)}><Plus size={15} /> New Opportunity</button>
+
+        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
+          <button className="btn btn-secondary" onClick={load} style={{ height: 36, display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+            <RefreshCw size={14} /> Refresh
+          </button>
+          <button className="btn btn-primary" onClick={() => setCreateOpen(true)} style={{ height: 36, display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+            <Plus size={15} /> New Opportunity
+          </button>
         </div>
       </div>
 
-      {bundle.notProvisioned && (
-        <div className="glass-panel" style={{ padding: '1rem', marginTop: '1rem', background: '#fffbeb', border: '1px solid #f59e0b' }}>
-          Proposals <code>268</code> / <code>269</code> have not been applied to production yet. Metrics below reflect currently accessible tables.
+      {/* Explicit DB Status / Error Banners (only when partial or error) */}
+      {!loading && bundle?.dbStatus === 'partial' && (
+        <div className="glass-panel" style={{ padding: '0.9rem 1rem', marginTop: '1rem', background: '#fffbeb', border: '1px solid #f59e0b', color: '#92400e' }}>
+          <strong>Partial Availability:</strong> Missing database objects: <code>{bundle.missingDependencies.join(', ')}</code>.
+        </div>
+      )}
+      {!loading && bundle?.dbStatus === 'error' && (
+        <div className="glass-panel" style={{ padding: '0.9rem 1rem', marginTop: '1rem', background: '#fef2f2', border: '1px solid #ef4444', color: '#b91c1c' }}>
+          <strong>Access Error:</strong> Required data could not be loaded ({bundle.queryErrors.join(' | ')}). Metrics are withheld rather than shown as zero.
         </div>
       )}
 
-      <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', margin: '1rem 0' }}>
-        {TABS.map((t) => (
-          <button
-            key={t.id}
-            className={`btn ${activeTab === t.id ? 'btn-primary' : 'btn-secondary'}`}
-            onClick={() => setActiveTab(t.id)}
-          >
-            {t.label}
-          </button>
-        ))}
+      {/* Improved Tabs */}
+      <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', margin: '1rem 0 1.25rem', borderBottom: '1px solid var(--border)', paddingBottom: '0.65rem' }}>
+        {TABS.map((t) => {
+          const active = activeTab === t.id;
+          return (
+            <button
+              key={t.id}
+              onClick={() => setActiveTab(t.id)}
+              style={{
+                padding: '0.45rem 0.9rem',
+                borderRadius: 8,
+                fontSize: '0.86rem',
+                fontWeight: active ? 600 : 500,
+                border: active ? '1px solid var(--primary)' : '1px solid var(--border)',
+                background: active ? 'var(--primary)' : 'var(--bg-surface)',
+                color: active ? '#fff' : 'var(--text-primary)',
+                cursor: 'pointer',
+              }}
+            >
+              {t.label}
+            </button>
+          );
+        })}
       </div>
 
-      {activeTab === 'overview' && kpis && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))', gap: '0.75rem' }}>
-            {[
-              ['Registered Dairy Farmers', kpis.totalRegisteredFarmers],
-              ['Completed Surveys', kpis.completedSurveys],
-              ['Incomplete Surveys', kpis.incompleteSurveys],
-              ['New Farmers This Month', kpis.newFarmersThisMonth],
-              ['Visited This Month', kpis.visitedThisMonth],
-              ['Upcoming Follow-ups', kpis.upcomingFollowUps],
-              ['Overdue Follow-ups', kpis.overdueFollowUps],
-              ['Farmers with Orders', kpis.farmersWithOrders],
-              ['Farmers Without Orders', kpis.farmersWithoutOrders],
-              ['Actual Dispatched Sales', `${kpis.totalDispatchedSalesCount} (${kpis.totalDispatchedSalesQty} qty)`],
-            ].map(([label, val]) => (
-              <div key={label} className="glass-panel" style={{ padding: '0.9rem' }}>
-                <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>{label}</div>
-                <div style={{ fontSize: '1.35rem', fontWeight: 700, marginTop: '0.25rem' }}>{val}</div>
-              </div>
-            ))}
+      {activeTab === 'overview' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+          {/* Grouped KPI Cards */}
+          <div>
+            <h4 style={{ margin: '0 0 0.6rem', fontSize: '0.9rem', textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-secondary)' }}>
+              Farmer Overview
+            </h4>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.75rem' }}>
+              <KpiCard label="Registered Dairy Farmers" value={fmtNum(kpis?.totalRegisteredFarmers)} onClick={() => navigate('/customers/farmers')} />
+              <KpiCard label="Completed Surveys" value={fmtNum(kpis?.completedSurveys)} tone="success" onClick={() => navigate('/customers/farmers/surveys')} />
+              <KpiCard label="Incomplete Surveys" value={fmtNum(kpis?.incompleteSurveys)} tone="warning" onClick={() => navigate('/customers/farmers/surveys')} />
+              <KpiCard label="New Farmers This Month" value={fmtNum(kpis?.newFarmersThisMonth)} />
+            </div>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '1rem' }}>
-            <div className="glass-panel" style={{ padding: '1rem' }}>
-              <h4 style={{ marginTop: 0 }}>A. Farm Size Segments</h4>
-              {Object.entries(segments.size).map(([k, v]) => (
-                <div key={k} style={{ display: 'flex', justifyContent: 'space-between', padding: '0.25rem 0' }}>
-                  <span>{k}</span><strong>{v}</strong>
-                </div>
-              ))}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '1.25rem' }}>
+            <div>
+              <h4 style={{ margin: '0 0 0.6rem', fontSize: '0.9rem', textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-secondary)' }}>
+                Field Activity
+              </h4>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '0.75rem' }}>
+                <KpiCard label="Visited This Month" value={fmtNum(kpis?.visitedThisMonth)} />
+                <KpiCard label="Upcoming Follow-ups" value={fmtNum(kpis?.upcomingFollowUps)} tone="warning" onClick={() => setActiveTab('followups')} />
+                <KpiCard label="Overdue Follow-ups" value={fmtNum(kpis?.overdueFollowUps)} tone="danger" onClick={() => setActiveTab('followups')} />
+              </div>
             </div>
-            <div className="glass-panel" style={{ padding: '1rem' }}>
-              <h4 style={{ marginTop: 0 }}>B. Sales Interest Segments</h4>
-              {Object.entries(segments.interest).map(([k, v]) => (
-                <div key={k} style={{ display: 'flex', justifyContent: 'space-between', padding: '0.25rem 0' }}>
-                  <span>{k}</span><strong>{v}</strong>
-                </div>
-              ))}
-            </div>
-            <div className="glass-panel" style={{ padding: '1rem' }}>
-              <h4 style={{ marginTop: 0 }}>C. Purchase Activity Segments</h4>
-              <div style={{ marginBottom: '0.5rem', display: 'flex', gap: '0.4rem', alignItems: 'center', fontSize: '0.78rem' }}>
-                <span>Inactivity Threshold (days):</span>
-                <input
-                  type="number"
-                  placeholder="Optional"
-                  value={inactiveDaysThreshold}
-                  onChange={(e) => setInactiveDaysThreshold(e.target.value)}
-                  style={{ width: 80, padding: '0.25rem', borderRadius: 4, border: '1px solid var(--border)' }}
+
+            <div>
+              <h4 style={{ margin: '0 0 0.6rem', fontSize: '0.9rem', textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-secondary)' }}>
+                Sales Performance
+              </h4>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '0.75rem' }}>
+                <KpiCard label="Farmers with Orders" value={fmtNum(kpis?.farmersWithOrders)} tone="success" onClick={() => setActiveTab('retention')} />
+                <KpiCard label="Farmers Without Orders" value={fmtNum(kpis?.farmersWithoutOrders)} />
+                <KpiCard
+                  label="Actual Dispatched Sales"
+                  value={kpis ? `${fmtNum(kpis.totalDispatchedSalesCount)} (${fmtNum(kpis.totalDispatchedSalesQty)} qty)` : '—'}
+                  tone="success"
                 />
               </div>
+            </div>
+          </div>
+
+          {!loading && kpis && kpis.totalRegisteredFarmers === 0 && (
+            <div className="glass-panel" style={{ padding: '1rem', border: '1px dashed var(--border)', color: 'var(--text-secondary)', fontSize: '0.88rem' }}>
+              <strong>No farmer survey records yet:</strong> Database tables are ready and connected, and <code>0</code> dairy farmers have been surveyed so far. Submit a First Visit Farmer Survey from Field Assist to populate live metrics.
+            </div>
+          )}
+
+          {/* Redesigned Segmentation Panels */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1rem' }}>
+            <div className="glass-panel" style={{ padding: '1.1rem' }}>
+              <h4 style={{ margin: '0 0 0.75rem' }}>A. Farm Size Segments</h4>
+              {Object.keys(segments.size).length === 0 ? (
+                <div className="text-secondary" style={{ fontSize: '0.86rem' }}>No farmers classified yet.</div>
+              ) : (
+                Object.entries(segments.size).map(([k, v]) => (
+                  <div key={k} style={{ display: 'flex', justifyContent: 'space-between', padding: '0.4rem 0', borderBottom: '1px solid var(--border)', fontSize: '0.88rem' }}>
+                    <span>{k}</span>
+                    <strong>{fmtNum(v)}</strong>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="glass-panel" style={{ padding: '1.1rem' }}>
+              <h4 style={{ margin: '0 0 0.75rem' }}>B. Sales Interest Segments</h4>
+              {Object.entries(segments.interest).map(([k, v]) => {
+                const st = INTEREST_COLORS[k] || INTEREST_COLORS.Unrated;
+                return (
+                  <div key={k} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.4rem 0', borderBottom: '1px solid var(--border)', fontSize: '0.88rem' }}>
+                    <span className="badge" style={{ background: st.bg, color: st.color, border: `1px solid ${st.border}` }}>{k}</span>
+                    <strong>{fmtNum(v)}</strong>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="glass-panel" style={{ padding: '1.1rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
+                <h4 style={{ margin: 0 }}>C. Purchase Activity Segments</h4>
+                <button
+                  className="btn btn-secondary"
+                  onClick={() => setSettingsOpen(true)}
+                  title="Configure Inactivity Threshold"
+                  style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem', display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}
+                >
+                  <Settings size={13} /> {inactiveDaysThreshold ? `${inactiveDaysThreshold}d` : 'Rules'}
+                </button>
+              </div>
               {Object.entries(segments.purchase).map(([k, v]) => (
-                <div key={k} style={{ display: 'flex', justifyContent: 'space-between', padding: '0.25rem 0' }}>
-                  <span>{k}</span><strong>{v}</strong>
+                <div key={k} style={{ display: 'flex', justifyContent: 'space-between', padding: '0.4rem 0', borderBottom: '1px solid var(--border)', fontSize: '0.88rem' }}>
+                  <span>{k}</span>
+                  <strong>{fmtNum(v)}</strong>
                 </div>
               ))}
             </div>
           </div>
 
-          <div className="glass-panel" style={{ padding: '1rem' }}>
-            <h4 style={{ marginTop: 0 }}>8-Stage Farmer Sales Funnel (Unique Farmers)</h4>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '0.6rem' }}>
-              {funnel.map((s) => (
-                <div key={s.stage} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: '0.7rem' }}>
-                  <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>{s.stage}</div>
-                  <div style={{ fontSize: '1.25rem', fontWeight: 700 }}>{s.count}</div>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--primary)' }}>{s.conversionPct}% conv.</div>
-                </div>
-              ))}
+          {/* Redesigned 8-Stage Sales Funnel */}
+          <div className="glass-panel" style={{ padding: '1.15rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.9rem' }}>
+              <h4 style={{ margin: 0 }}>8-Stage Farmer Sales Funnel (Unique Farmers)</h4>
+              <span className="text-secondary" style={{ fontSize: '0.78rem' }}>
+                Booked Orders and Goods Dispatched are tracked separately
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: '0.65rem', overflowX: 'auto', paddingBottom: '0.4rem' }}>
+              {funnel.map((s, idx) => {
+                const prevCount = idx > 0 ? funnel[idx - 1].count : s.count;
+                const convLabel =
+                  idx === 0
+                    ? s.count > 0
+                      ? '100% base'
+                      : '—'
+                    : prevCount > 0
+                    ? `${s.conversionPct}% from prev`
+                    : '—';
+                return (
+                  <div
+                    key={s.stage}
+                    style={{
+                      minWidth: 145,
+                      flex: '1 0 145px',
+                      border: '1px solid var(--border)',
+                      borderRadius: 10,
+                      padding: '0.8rem',
+                      background: 'var(--bg-base)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      justifyContent: 'space-between',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
+                      <span>Stage {idx + 1}</span>
+                      {idx < funnel.length - 1 && <ArrowRight size={12} />}
+                    </div>
+                    <div style={{ fontSize: '0.82rem', fontWeight: 600, marginTop: '0.3rem', minHeight: '2.2em' }}>{s.stage}</div>
+                    <div style={{ fontSize: '1.4rem', fontWeight: 700, marginTop: '0.35rem' }}>{fmtNum(s.count)}</div>
+                    <div style={{ fontSize: '0.74rem', color: 'var(--primary)', marginTop: '0.2rem' }}>{convLabel}</div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -397,11 +607,11 @@ export default function FarmerAnalytics() {
 
       {activeTab === 'opportunities' && (
         <div className="glass-panel" style={{ padding: '1rem', overflowX: 'auto' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.75rem' }}>
-            <h4 style={{ margin: 0 }}>Farmer Product Opportunities ({bundle.opportunities.length})</h4>
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.75rem', alignItems: 'center' }}>
+            <h4 style={{ margin: 0 }}>Farmer Product Opportunities ({fmtNum(bundle?.opportunities?.length || 0)})</h4>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
               <button className="btn btn-secondary" disabled={oppPage <= 1} onClick={() => setOppPage(oppPage - 1)}><ChevronLeft size={15} /></button>
-              <span>Page {oppPage} of {totalOppPages}</span>
+              <span style={{ fontSize: '0.85rem' }}>Page {oppPage} of {totalOppPages}</span>
               <button className="btn btn-secondary" disabled={oppPage >= totalOppPages} onClick={() => setOppPage(oppPage + 1)}><ChevronRight size={15} /></button>
             </div>
           </div>
@@ -425,7 +635,7 @@ export default function FarmerAnalytics() {
                   <tr key={o.id} style={{ borderBottom: '1px solid var(--border)' }}>
                     <td style={{ padding: '0.5rem' }}>
                       <Link to={`/customers/${o.party_id}`} style={{ fontWeight: 600, color: 'var(--primary)' }}>
-                        {p.crm_parties?.contact_name || p.crm_parties?.firm_name || 'Farmer'}
+                        {p.crm_parties?.display_name || p.crm_parties?.legal_or_core_name || p.farm_name || 'Farmer'}
                       </Link>
                       <div className="text-secondary" style={{ fontSize: '0.78rem' }}>{p.village || '—'}</div>
                     </td>
@@ -459,7 +669,7 @@ export default function FarmerAnalytics() {
 
       {activeTab === 'followups' && (
         <div className="glass-panel" style={{ padding: '1rem' }}>
-          <h4 style={{ marginTop: 0 }}>Priority-Based Farmer Follow-ups ({priorityFollowUps.length})</h4>
+          <h4 style={{ marginTop: 0 }}>Priority-Based Farmer Follow-ups ({fmtNum(priorityFollowUps.length)})</h4>
           {priorityFollowUps.map((f) => {
             const tel = buildTelLink(f.mobile);
             const wa = buildWhatsAppLink(f.mobile, `Namaste ${f.farmerName}`);
@@ -497,7 +707,7 @@ export default function FarmerAnalytics() {
             )}
             <select value={perfFilters.salespersonId} onChange={(e) => setPerfFilters((x) => ({ ...x, salespersonId: e.target.value }))}>
               <option value="ALL">All Salespersons</option>
-              {bundle.staffList.map((s) => <option key={s.id} value={s.id}>{s.display_name || s.email}</option>)}
+              {(bundle?.staffList || []).map((s) => <option key={s.id} value={s.id}>{s.display_name || s.email}</option>)}
             </select>
             <input type="text" placeholder="Territory..." value={perfFilters.territory} onChange={(e) => setPerfFilters((x) => ({ ...x, territory: e.target.value }))} />
             <input type="text" placeholder="Village..." value={perfFilters.village} onChange={(e) => setPerfFilters((x) => ({ ...x, village: e.target.value }))} />
@@ -564,8 +774,38 @@ export default function FarmerAnalytics() {
                   <td style={{ padding: '0.45rem' }}>{r.nextFollowUpDate || '—'}</td>
                 </tr>
               ))}
+              {retentionRows.length === 0 && (
+                <tr><td colSpan={6} style={{ padding: '1rem' }}>No farmer retention records yet.</td></tr>
+              )}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {/* Inactivity Threshold Settings Modal */}
+      {settingsOpen && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem' }}>
+          <div className="glass-panel" style={{ maxWidth: 420, width: '100%', padding: '1.25rem', background: 'var(--bg-surface)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
+              <h4 style={{ margin: 0 }}>Purchase Inactivity Threshold</h4>
+              <button className="btn btn-secondary" onClick={() => setSettingsOpen(false)} style={{ padding: '0.25rem' }}><X size={16} /></button>
+            </div>
+            <p className="text-secondary" style={{ fontSize: '0.84rem' }}>
+              Set an approved inactivity window (in days) to classify Repeat/First-Time buyers as Inactive. Leave blank to disable automatic inactivity classification.
+            </p>
+            <input
+              type="number"
+              min="1"
+              placeholder="e.g. 90 days (optional)"
+              value={inactiveDaysThreshold}
+              onChange={(e) => setInactiveDaysThreshold(e.target.value)}
+              style={{ width: '100%', padding: '0.5rem', borderRadius: 6, border: '1px solid var(--border)' }}
+            />
+            <div style={{ marginTop: '0.85rem', display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+              <button className="btn btn-secondary" onClick={() => { setInactiveDaysThreshold(''); setSettingsOpen(false); }}>Clear</button>
+              <button className="btn btn-primary" onClick={() => setSettingsOpen(false)}>Apply</button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -580,15 +820,15 @@ export default function FarmerAnalytics() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
               <select value={newOpp.partyId} onChange={(e) => setNewOpp((p) => ({ ...p, partyId: e.target.value }))} style={{ padding: '0.45rem' }}>
                 <option value="">-- Select Registered Farmer --</option>
-                {bundle.profiles.map((p) => (
+                {(bundle?.profiles || []).map((p) => (
                   <option key={p.party_id} value={p.party_id}>
-                    {p.crm_parties?.contact_name || p.crm_parties?.firm_name} ({p.village || '—'})
+                    {p.crm_parties?.display_name || p.crm_parties?.legal_or_core_name || p.farm_name} ({p.village || '—'})
                   </option>
                 ))}
               </select>
               <select value={newOpp.productId} onChange={(e) => setNewOpp((p) => ({ ...p, productId: e.target.value }))} style={{ padding: '0.45rem' }}>
                 <option value="">-- Select Approved Shubh Labh Product --</option>
-                {bundle.products.map((prod) => (
+                {(bundle?.products || []).map((prod) => (
                   <option key={prod.id} value={prod.id}>{prod.name}</option>
                 ))}
               </select>

@@ -229,7 +229,7 @@ export default function FarmerDirectory() {
                         <tr key={r.id} style={{ borderBottom: '1px solid var(--border)' }}>
                           <td style={{ padding: '0.5rem' }}>
                             <Link to={`/customers/${r.party_id}`} style={{ fontWeight: 600, color: 'var(--primary)' }}>
-                              {party.contact_name || party.firm_name || 'Farmer'}
+                              {party.display_name || party.legal_or_core_name || r.farm_name || 'Farmer'}
                             </Link>
                           </td>
                           <td style={{ padding: '0.5rem' }}>{party.mobile || '—'}</td>

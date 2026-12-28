@@ -270,10 +270,10 @@ export default function FarmerSurveyReports() {
               <div>Buffaloes (Total / Milking): <strong>{selectedSurvey.total_adult_buffaloes ?? '—'} / {selectedSurvey.milking_buffaloes ?? '—'}</strong></div>
               <div>Farmer-Reported Milk: <strong>{selectedSurvey.dailyMilkLitres} L/day</strong></div>
               <div>Measured Fat % (Cow / Buff): <strong>{selectedSurvey.cow_milk_fat_pct ?? '—'}% / {selectedSurvey.buffalo_milk_fat_pct ?? '—'}%</strong> ({selectedSurvey.fat_measurement_source || '—'})</div>
-              <div>Feed Brand &amp; Daily Qty: <strong>{selectedSurvey.current_feed_brand || '—'} ({selectedSurvey.daily_concentrate_qty_kg ?? '—'} kg)</strong></div>
+              <div>Feed Brand &amp; Daily Qty: <strong>{selectedSurvey.current_feed_brand || '—'} ({selectedSurvey.daily_concentrate_kg ?? '—'} kg)</strong></div>
               <div>Monthly Feed Spend: <strong>{selectedSurvey.monthly_feed_expenditure ?? '—'}</strong></div>
               <div>Products Discussed: <strong>{Array.isArray(selectedSurvey.products_discussed) ? selectedSurvey.products_discussed.join(', ') : '—'}</strong></div>
-              <div>Expected Monthly Req: <strong>{selectedSurvey.expected_monthly_requirement_kg ?? '—'} kg</strong></div>
+              <div>Expected Monthly Req: <strong>{selectedSurvey.expected_monthly_qty ?? '—'} kg</strong></div>
               <div>Decision Maker: <strong>{selectedSurvey.decision_maker || '—'}</strong></div>
               <div>Next Follow-up: <strong>{selectedSurvey.next_follow_up_date || '—'}</strong></div>
             </div>
