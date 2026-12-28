@@ -76,6 +76,7 @@ export const SECTION_IDS = {
   DAILY_WORK: 'daily-work',
   WORKSPACE: 'workspace',
   CUSTOMER_MANAGEMENT: 'customer-management',
+  FARMER_MANAGEMENT: 'farmer-management',
   CUSTOMER_GROWTH: 'customer-growth',
   SALES_DEMAND: 'sales-demand',
   OPERATIONS: 'operations',
@@ -271,6 +272,54 @@ export const NAV_SECTIONS = [
         icon: Smartphone,
         badgeSource: null,
         permissionKey: 'admin',
+        pinEligible: true,
+      },
+    ],
+  },
+
+  // ══════════════════════════════════════
+  // 2B. FARMER MANAGEMENT
+  // ══════════════════════════════════════
+  {
+    id: SECTION_IDS.FARMER_MANAGEMENT,
+    title: 'Farmer Management',
+    collapsible: true,
+    dividerBefore: false,
+    items: [
+      {
+        id: 'farmer-directory',
+        label: 'Farmer Directory',
+        href: '/customers/farmers',
+        icon: Users,
+        badgeSource: null,
+        permissionKey: 'all',
+        pinEligible: true,
+      },
+      {
+        id: 'farmer-survey-reports',
+        label: 'Farmer Survey Reports',
+        href: '/customers/farmers/surveys',
+        icon: FileText,
+        badgeSource: null,
+        permissionKey: 'all',
+        pinEligible: true,
+      },
+      {
+        id: 'farmer-followups',
+        label: 'Farmer Follow-ups',
+        href: '/customers/farmers?tab=followups',
+        icon: Clock,
+        badgeSource: null,
+        permissionKey: 'all',
+        pinEligible: true,
+      },
+      {
+        id: 'farmer-analytics',
+        label: 'Farmer Analytics',
+        href: '/customers/farmers/analytics',
+        icon: BarChart2,
+        badgeSource: null,
+        permissionKey: 'all',
         pinEligible: true,
       },
     ],

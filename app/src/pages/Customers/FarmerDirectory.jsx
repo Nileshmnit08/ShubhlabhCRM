@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   Search,
   ChevronLeft,
@@ -18,7 +18,14 @@ import {
 import { buildTelLink, buildWhatsAppLink } from '../../lib/communicationHub';
 
 export default function FarmerDirectory() {
-  const [activeTab, setActiveTab] = useState('directory');
+  const [searchParams] = useSearchParams();
+  const [activeTab, setActiveTab] = useState(
+    searchParams.get('tab') === 'followups' ? 'followups' : 'directory'
+  );
+  useEffect(() => {
+    const t = searchParams.get('tab');
+    if (t === 'followups' || t === 'directory') setActiveTab(t);
+  }, [searchParams]);
   const [staffList, setStaffList] = useState([]);
   const [loading, setLoading] = useState(true);
   const [notProvisioned, setNotProvisioned] = useState(false);
@@ -113,6 +120,9 @@ export default function FarmerDirectory() {
           </p>
         </div>
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <Link to="/customers/farmers/surveys" className="btn btn-secondary">
+            Survey Reports
+          </Link>
           <Link to="/customers/farmers/analytics" className="btn btn-secondary">
             Farmer Analytics
           </Link>
