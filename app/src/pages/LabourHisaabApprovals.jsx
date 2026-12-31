@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { ClipboardCheck, RefreshCw, AlertCircle, PlugZap, CheckCircle2, XCircle, ArrowLeft, History, Trash2 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { formatInr, monthStart, quantityLabel, workTypeLabel, isPermissionError } from '../lib/labourHisaabData';
-import { formatIst, formatIstTime, sortRegisters, registerTimeline, registerTotals, decideRegister, deleteWorkEntry, singleFlight, EVENT_LABELS, isRegisterNotInstalled, diffAgainstApproved } from '../lib/labourApprovals';
+import { formatIst, formatIstTime, sortRegisters, registerTimeline, registerTotals, applyWorkingCountsToRegisters, decideRegister, deleteWorkEntry, singleFlight, EVENT_LABELS, isRegisterNotInstalled, diffAgainstApproved } from '../lib/labourApprovals';
 
 /**
  * LH-DAILY-REGISTER-APPROVAL-01: approve or reject LabourHisaab daily registers (admin only).
@@ -49,7 +49,7 @@ export default function LabourHisaabApprovals() {
   const load = useCallback(async ({ silent = false } = {}) => {
     if (!silent) setState('loading');
     try {
-      const [cRes, rRes] = await Promise.all([
+      const [cRes, rRes, linesRes, statusRes] = await Promise.all([
         supabase.from('contractors').select('id, name, is_active').order('name'),
         (() => {
           let q = supabase.from('v_lh_daily_registers')
@@ -59,11 +59,29 @@ export default function LabourHisaabApprovals() {
           if (statusFilter !== 'ALL') q = q.eq('status', statusFilter);
           return q;
         })(),
+        (() => {
+          let q = supabase.from('v_labour_work_lines')
+            .select('contractor_id, work_date, labourer_id, allocated_amount')
+            .gte('work_date', fromDate).lte('work_date', toDate);
+          if (contractorId !== 'ALL') q = q.eq('contractor_id', contractorId);
+          return q;
+        })(),
+        (() => {
+          let q = supabase.from('labour_daily_labourer_status')
+            .select('contractor_id, work_date, labourer_id, is_active')
+            .gte('work_date', fromDate).lte('work_date', toDate);
+          if (contractorId !== 'ALL') q = q.eq('contractor_id', contractorId);
+          return q;
+        })(),
       ]);
       if (cRes.error) throw cRes.error;
       if (rRes.error) throw rRes.error;
       setContractors(cRes.data || []);
-      setRegisters(rRes.data || []);
+      const rawRegs = rRes.data || [];
+      const reconciledRegs = linesRes.error
+        ? rawRegs
+        : applyWorkingCountsToRegisters(rawRegs, linesRes.data || [], statusRes.error ? [] : (statusRes.data || []));
+      setRegisters(reconciledRegs);
       setState('ready');
     } catch (e) {
       if (isRegisterNotInstalled(e)) setState('not_installed');
@@ -88,7 +106,7 @@ export default function LabourHisaabApprovals() {
     setOpenId(reg.id); setDetail(null); setDetailError(''); setConfirm(null); setReason('');
     if (!keepNotice) setNotice(null);
     try {
-      const [eRes, lRes, evRes] = await Promise.all([
+      const [eRes, lRes, evRes, stRes] = await Promise.all([
         supabase.from('daily_work_entries')
           .select('id, work_date, work_type, rate_snapshot, rate_unit_snapshot, total_weight_kg, total_bags, total_batches, calculated_labour_amount, notes, recorded_at, work_completed_at, created_at, updated_at, created_by, updated_by')
           .eq('contractor_id', reg.contractor_id).eq('work_date', reg.work_date),
@@ -98,8 +116,12 @@ export default function LabourHisaabApprovals() {
         supabase.from('labour_daily_register_events')
           .select('id, action, from_status, to_status, revision, reason, actor, at')
           .eq('register_id', reg.id).order('at', { ascending: true }),
+        supabase.from('labour_daily_labourer_status')
+          .select('contractor_id, work_date, labourer_id, is_active')
+          .eq('contractor_id', reg.contractor_id).eq('work_date', reg.work_date),
       ]);
       for (const r of [eRes, lRes, evRes]) if (r.error) throw r.error;
+      const dayStatusRows = stRes.error ? [] : (stRes.data || []);
       // Reviewed versions (proposal 253). Before 253 is installed there are none — not an error.
       const snRes = await supabase.from('labour_daily_register_snapshots')
         .select('id, revision, decision, reason, decided_by, decided_at, entry_count, total_amount, entries, backfilled')
@@ -113,7 +135,7 @@ export default function LabourHisaabApprovals() {
         const { data: u } = await supabase.from('app_users').select('id, email').in('id', ids);
         users = Object.fromEntries((u || []).map(x => [x.id, x.email]));
       }
-      setDetail({ register: reg, entries: eRes.data || [], lines: lRes.data || [], events: evRes.data || [], snapshots, users });
+      setDetail({ register: reg, entries: eRes.data || [], lines: lRes.data || [], dayStatusRows, events: evRes.data || [], snapshots, users });
     } catch (e) {
       setDetailError(e?.message || 'Could not load the register.');
     }
@@ -213,8 +235,8 @@ export default function LabourHisaabApprovals() {
     }
   };
 
-  const timeline = useMemo(() => (detail ? registerTimeline(detail.entries, detail.lines) : []), [detail]);
-  const totals = useMemo(() => (detail ? registerTotals(detail.entries, detail.lines) : null), [detail]);
+  const timeline = useMemo(() => (detail ? registerTimeline(detail.entries, detail.lines, detail.dayStatusRows) : []), [detail]);
+  const totals = useMemo(() => (detail ? registerTotals(detail.entries, detail.lines, detail.dayStatusRows) : null), [detail]);
   const list = useMemo(() => sortRegisters(registers), [registers]);
   // Last APPROVED version of this day (proposal 253) and how the current day differs from it.
   const lastApproved = useMemo(() => (detail ? [...(detail.snapshots || [])].reverse().find(s => s.decision === 'Approved') || null : null), [detail]);

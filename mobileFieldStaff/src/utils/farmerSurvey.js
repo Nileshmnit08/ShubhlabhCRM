@@ -21,6 +21,7 @@ export const MILK_CHANNELS = [
 export const FARMER_PROBLEM_OPTIONS = [
   'Low milk production',
   'Low milk fat',
+  'Low SNF',
   'High feed cost',
   'Low feed intake',
   'Animal body condition concerns',
@@ -33,7 +34,29 @@ export const FARMER_PROBLEM_OPTIONS = [
 export const INTEREST_LEVELS = ['Hot', 'Warm', 'Cold'];
 
 export const USAGE_OPTIONS = ['Yes', 'No', 'Sometimes', "Don't Know"];
-export const FODDER_OPTIONS = ['Sufficient', 'Moderate', 'Scarce', "Don't Know"];
+export const FODDER_OPTIONS = ['Sufficient', 'Moderate', 'Scarce', 'Not Available', "Don't Know"];
+export const MEASUREMENT_SOURCES = ['Farmer Reported', 'Milk Collection Slip', 'Tested', "Don't Know"];
+export const DECISION_MAKERS = ['Farmer', 'Family Member', 'Other'];
+
+export function toggleFarmerProblemSelection(current = [], item) {
+  const list = Array.isArray(current) ? current : [];
+  if (item === 'No major problem') {
+    return list.includes('No major problem') ? [] : ['No major problem'];
+  }
+  const withoutNone = list.filter((x) => x !== 'No major problem');
+  return withoutNone.includes(item)
+    ? withoutNone.filter((x) => x !== item)
+    : [...withoutNone, item];
+}
+
+export function resolveQuickFollowUpDate(daysOffset, baseDate = new Date()) {
+  const d = new Date(baseDate.getTime());
+  d.setDate(d.getDate() + Number(daysOffset || 0));
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
 
 function toIntOrNull(v) {
   if (v === '' || v === null || v === undefined) return null;

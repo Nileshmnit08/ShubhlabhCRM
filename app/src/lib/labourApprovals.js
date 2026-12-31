@@ -33,10 +33,55 @@ export function sortRegisters(rows = []) {
     || String(a.contractor_name || '').localeCompare(String(b.contractor_name || '')));
 }
 
+/**
+ * Determines which distinct labourers actually worked for a contractor on a business date.
+ * Excludes labourers marked is_active = false in labour_daily_labourer_status for that date
+ * and excludes zero-amount allocation lines unless explicitly active with zero total day wage.
+ */
+export function getWorkingLabourerIds({ lines = [], dayStatusRows = [], contractorId = null, workDate = null } = {}) {
+  const targetDate = workDate ? String(workDate).slice(0, 10) : null;
+  const statusMap = new Map();
+  for (const s of dayStatusRows || []) {
+    if (contractorId && s.contractor_id && s.contractor_id !== contractorId) continue;
+    if (targetDate && s.work_date && String(s.work_date).slice(0, 10) !== targetDate) continue;
+    if (s.labourer_id) statusMap.set(s.labourer_id, s.is_active !== false);
+  }
+
+  const workingIds = new Set();
+  for (const l of lines || []) {
+    if (!l?.labourer_id) continue;
+    if (contractorId && l.contractor_id && l.contractor_id !== contractorId) continue;
+    if (targetDate && l.work_date && String(l.work_date).slice(0, 10) !== targetDate) continue;
+    if (statusMap.has(l.labourer_id) && statusMap.get(l.labourer_id) === false) continue;
+    const amt = Number(l.allocated_amount) || 0;
+    if (amt > 0 || statusMap.get(l.labourer_id) === true) {
+      workingIds.add(l.labourer_id);
+    }
+  }
+  return workingIds;
+}
+
+export function applyWorkingCountsToRegisters(registers = [], lines = [], dayStatusRows = []) {
+  return (registers || []).map((r) => {
+    const workingIds = getWorkingLabourerIds({
+      lines,
+      dayStatusRows,
+      contractorId: r.contractor_id,
+      workDate: r.work_date,
+    });
+    return {
+      ...r,
+      labourer_count: workingIds.size,
+    };
+  });
+}
+
 /** Work entries of one register in time order (completed, else recorded, else server time). */
-export function registerTimeline(entries = [], lines = []) {
+export function registerTimeline(entries = [], lines = [], dayStatusRows = []) {
+  const workingIds = getWorkingLabourerIds({ lines, dayStatusRows });
   const people = new Map();
   lines.forEach(l => {
+    if (!workingIds.has(l.labourer_id)) return;
     const list = people.get(l.work_entry_id) || [];
     list.push({ name: l.labourer_name || '—', amount: Number(l.allocated_amount) || 0 });
     people.set(l.work_entry_id, list);
@@ -48,11 +93,12 @@ export function registerTimeline(entries = [], lines = []) {
 }
 
 /** Totals of one register, from its real entries. */
-export function registerTotals(entries = [], lines = []) {
+export function registerTotals(entries = [], lines = [], dayStatusRows = []) {
+  const workingIds = getWorkingLabourerIds({ lines, dayStatusRows });
   return {
     entries: entries.length,
     amount: Math.round(entries.reduce((s, e) => s + (Number(e.calculated_labour_amount) || 0), 0) * 100) / 100,
-    labourers: new Set(lines.map(l => l.labourer_id)).size,
+    labourers: workingIds.size,
     bags: entries.reduce((s, e) => s + (Number(e.total_bags) || 0), 0),
   };
 }
